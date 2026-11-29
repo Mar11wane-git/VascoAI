@@ -644,9 +644,9 @@ export default function VoiceModeOverlay({
           ensurePlayer(playCtxRef.current || primeVoiceAudio()).then(() => playerRef.current)
         );
       } else {
-        const token = localStorage.getItem('vasco_auth_token') || '';
+        // Signed in by the session cookie (sent with the WebSocket handshake), never a token in the URL.
         const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-        ws = new WebSocket(`${proto}://${window.location.host}/api/voice/live?token=${encodeURIComponent(token)}`);
+        ws = new WebSocket(`${proto}://${window.location.host}/api/voice/live`);
         ws.binaryType = 'arraybuffer';
       }
       wsRef.current = ws;

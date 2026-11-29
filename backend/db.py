@@ -391,6 +391,14 @@ SCHEMA = [
         CONSTRAINT fk_conversations_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
+    """
+    CREATE TABLE IF NOT EXISTS rate_limits (
+        k           VARCHAR(191) NOT NULL PRIMARY KEY,
+        hits        INT          NOT NULL DEFAULT 0,
+        expires_at  BIGINT       NOT NULL,
+        INDEX idx_rate_limits_expiry (expires_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
 ]
 
 
@@ -503,6 +511,14 @@ PG_SCHEMA = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations (user_id, updated_ms)",
+    """
+    CREATE TABLE IF NOT EXISTS rate_limits (
+        k           VARCHAR(191) NOT NULL PRIMARY KEY,
+        hits        INT          NOT NULL DEFAULT 0,
+        expires_at  BIGINT       NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_rate_limits_expiry ON rate_limits (expires_at)",
 ]
 
 

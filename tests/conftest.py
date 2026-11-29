@@ -44,13 +44,30 @@ def client():
         yield c
 
 
+PASSWORD = "Vasco-test-Pw-2026"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_state(request):
+    """Every test starts with empty rate-limit counters and a cookie-less shared client."""
+    if DB_OK:
+        db.execute("DELETE FROM rate_limits")
+        if "client" in request.fixturenames:
+            request.getfixturevalue("client").cookies.clear()
+    yield
+
+
 def _register(client):
+    """Registers a fresh user; API-style access with `Authorization: Bearer` (the browser uses the cookie)."""
     email = f"test.{uuid.uuid4().hex[:12]}@example.com"
-    r = client.post("/api/auth/register", json={"name": "Test User", "email": email, "password": "secret123"})
+    r = client.post("/api/auth/register", json={"name": "Test User", "email": email, "password": PASSWORD})
     assert r.status_code == 200, r.text
-    data = r.json()
-    return {"email": email, "token": data["token"], "user": data["user"],
-            "headers": {"Authorization": f"Bearer {data['token']}"}}
+    token = r.cookies.get("vasco_session")
+    assert token and "token" not in r.json()
+    client.cookies.clear()  # the shared client stays anonymous: each test says which user it is
+    db.execute("DELETE FROM rate_limits")  # registering many test users from one "IP"
+    return {"email": email, "token": token, "user": r.json()["user"],
+            "headers": {"Authorization": f"Bearer {token}"}}
 
 
 @pytest.fixture

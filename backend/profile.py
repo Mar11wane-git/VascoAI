@@ -10,6 +10,7 @@ from backend import db
 from backend.auth import (
     default_avatar,
     get_user_row,
+    hash_token,
     log_activity,
     public_user,
     set_password,
@@ -197,16 +198,18 @@ def change_password(user_id: str, current: str, new: str, keep_token: str, ip: s
     if current and current == new:
         raise ValueError("Le nouveau mot de passe doit être différent de l'ancien.")
     set_password(user_id, new)
-    closed = db.execute("DELETE FROM sessions WHERE user_id=%s AND token<>%s", (user_id, keep_token))
+    closed = db.execute("DELETE FROM sessions WHERE user_id=%s AND token<>%s", (user_id, hash_token(keep_token)))
     log_activity(user_id, "password", "Mot de passe modifié", ip)
     return closed
 
 
-def _session_id(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()[:16]
+def _session_id(stored: str) -> str:
+    """Public id of a session row (the row itself holds the token's hash)."""
+    return hashlib.sha256(stored.encode()).hexdigest()[:16]
 
 
 def list_sessions(user_id: str, current_token: str) -> List[Dict[str, Any]]:
+    current = hash_token(current_token)
     rows = db.query(
         "SELECT token, user_agent, ip_address, login_method, created_at, last_seen_at FROM sessions "
         "WHERE user_id=%s ORDER BY last_seen_at DESC LIMIT 20",
@@ -215,7 +218,7 @@ def list_sessions(user_id: str, current_token: str) -> List[Dict[str, Any]]:
     return [
         {
             "id": _session_id(r["token"]),
-            "current": r["token"] == current_token,
+            "current": r["token"] == current,
             "user_agent": r["user_agent"],
             "ip": r["ip_address"],
             "method": r["login_method"],
@@ -227,9 +230,10 @@ def list_sessions(user_id: str, current_token: str) -> List[Dict[str, Any]]:
 
 
 def revoke_session(user_id: str, session_id: str, current_token: str) -> bool:
+    current = hash_token(current_token)
     for r in db.query("SELECT token FROM sessions WHERE user_id=%s", (user_id,)):
         if _session_id(r["token"]) == session_id:
-            if r["token"] == current_token:
+            if r["token"] == current:
                 raise ValueError("Utilisez « Se déconnecter » pour fermer la session actuelle.")
             db.execute("DELETE FROM sessions WHERE token=%s", (r["token"],))
             return True
@@ -237,7 +241,7 @@ def revoke_session(user_id: str, session_id: str, current_token: str) -> bool:
 
 
 def revoke_other_sessions(user_id: str, current_token: str) -> int:
-    return db.execute("DELETE FROM sessions WHERE user_id=%s AND token<>%s", (user_id, current_token))
+    return db.execute("DELETE FROM sessions WHERE user_id=%s AND token<>%s", (user_id, hash_token(current_token)))
 
 
 def list_activity(user_id: str, limit: int = 30) -> List[Dict[str, Any]]:

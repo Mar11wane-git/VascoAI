@@ -122,13 +122,14 @@ def get_api_keys_status() -> Dict[str, Any]:
     status = {}
     for k in keys:
         val = os.getenv(k, "").strip()
-        status[k] = {
-            "configured": bool(val),
-            "masked": (val[:4] + "..." + val[-4:]) if len(val) > 8 else ("Configurée" if val else "")
-        }
+        # This status is public (/api/models): never any character of the key itself.
+        status[k] = {"configured": bool(val), "masked": "Configurée" if val else ""}
+    app_url = (os.getenv("APP_URL", "").strip() or "http://localhost:8000")
+    local = app_url.startswith(("http://localhost", "http://127.0.0.1")) and not os.getenv("VERCEL")
     status["OLLAMA_BASE_URL"] = {
         "configured": True,
-        "value": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip()
+        # The address of a server's private Ollama is not shown to visitors of a public deployment.
+        "value": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip() if local else "",
     }
     return status
 
@@ -199,7 +200,8 @@ async def call_gemini(
     api_key: str,
 ) -> Tuple[Optional[str], str]:
     """Calls Google Gemini REST API with native multimodal support."""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    # The key goes in a header: a URL ends up in error messages and logs.
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     contents = []
     for i, msg in enumerate(messages):
@@ -236,7 +238,7 @@ async def call_gemini(
     }
 
     client = get_shared_client()
-    resp = await client.post(url, json=payload)
+    resp = await client.post(url, json=payload, headers={"x-goog-api-key": api_key})
     if resp.status_code != 200:
         err_detail = resp.text
         try:

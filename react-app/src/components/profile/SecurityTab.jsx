@@ -56,7 +56,7 @@ export default function SecurityTab({ hasPassword, provider, showToast, onLogout
 
   const submitPassword = async (e) => {
     e.preventDefault();
-    if (next.length < 6) return showToast('Le mot de passe doit contenir au moins 6 caractères.');
+    if (next.length < 8) return showToast('Le mot de passe doit contenir au moins 8 caractères.');
     if (next !== confirm) return showToast('Les deux mots de passe ne correspondent pas.');
     setSaving(true);
     try {
@@ -140,7 +140,7 @@ export default function SecurityTab({ hasPassword, provider, showToast, onLogout
             </Field>
           )}
           <Field label="Nouveau mot de passe">
-            <PasswordInput value={next} onChange={setNext} autoComplete="new-password" placeholder="6 caractères minimum" />
+            <PasswordInput value={next} onChange={setNext} autoComplete="new-password" placeholder="8 caractères minimum" />
           </Field>
           {next && (
             <div className="pf-strength">

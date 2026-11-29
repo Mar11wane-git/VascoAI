@@ -42,8 +42,16 @@ USER_AGENT = os.getenv(
 MAX_TOOL_OUTPUT_CHARS = 12_000
 
 
+def _is_public_deployment() -> bool:
+    app_url = os.getenv("APP_URL", "").strip() or "http://localhost:8000"
+    return bool(os.getenv("VERCEL")) or not app_url.startswith(("http://localhost", "http://127.0.0.1"))
+
+
 def code_execution_enabled() -> bool:
-    return os.getenv("AGENT_CODE_EXECUTION", "false").strip().lower() in ("1", "true", "yes", "on")
+    """run_python executes model-written code in a plain subprocess, which is NOT a sandbox: it can only be
+    switched on (AGENT_CODE_EXECUTION=true) for a personal install on localhost, never on a public server."""
+    wanted = os.getenv("AGENT_CODE_EXECUTION", "false").strip().lower() in ("1", "true", "yes", "on")
+    return wanted and not _is_public_deployment()
 
 
 # =====================================================================
@@ -233,21 +241,39 @@ async def tool_web_search(args: Dict[str, Any]) -> ToolOutput:
 # =====================================================================
 
 MAX_FETCH_BYTES = 3 * 1024 * 1024
+FETCH_PORTS = {80, 443, 8080, 8443}
+
+
+def _public_ip(value: str) -> Optional[str]:
+    """The address itself if it is a public internet address, else None (private, loopback, link-local,
+    cloud metadata, carrier-grade NAT, documentation, multicast... and IPv4 hidden in IPv6)."""
+    try:
+        ip = ipaddress.ip_address(value.split("%")[0])
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address):
+        inner = ip.ipv4_mapped or ip.sixtofour or (ip.teredo[1] if ip.teredo else None)
+        if inner is not None and _public_ip(str(inner)) is None:
+            return None
+    if not ip.is_global or ip.is_multicast:
+        return None
+    return str(ip)
+
+
+def _resolve_public(host: str) -> Optional[str]:
+    """One address to connect to, only if EVERY address the name resolves to is public."""
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError, OSError):
+        return None
+    addresses = [info[4][0] for info in infos]
+    if not addresses or any(_public_ip(a) is None for a in addresses):
+        return None
+    return _public_ip(addresses[0])
 
 
 def _is_public_host(host: str) -> bool:
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror:
-        return False
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if (
-            ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-            or ip.is_reserved or ip.is_unspecified
-        ):
-            return False
-    return True
+    return _resolve_public(host) is not None
 
 
 def _html_to_text(html: str) -> tuple[str, str]:
@@ -281,13 +307,26 @@ async def tool_fetch_url(args: Dict[str, Any]) -> ToolOutput:
         current = url
         for _hop in range(6):
             parsed = urllib.parse.urlparse(current)
-            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            try:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            except ValueError:
+                port = -1
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
+                    or parsed.password or port not in FETCH_PORTS):
                 return ToolOutput(content=f"Refused: only public http(s) URLs are allowed ({current}).", ok=False,
                                   summary="URL refusée")
-            if not await asyncio.to_thread(_is_public_host, parsed.hostname):
+            ip = await asyncio.to_thread(_resolve_public, parsed.hostname)
+            if not ip:
                 return ToolOutput(content=f"Refused: {parsed.hostname} is not a public internet host.", ok=False,
                                   summary="Hôte non autorisé")
-            async with client.stream("GET", current) as resp:
+            # Connect to the address just checked (a second DNS lookup could answer with a private one:
+            # DNS rebinding). TLS still checks the certificate against the real host name (SNI).
+            pinned_netloc = (f"[{ip}]" if ":" in ip else ip) + (f":{parsed.port}" if parsed.port else "")
+            pinned = parsed._replace(netloc=pinned_netloc).geturl()
+            name = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+            host_header = name + (f":{parsed.port}" if parsed.port else "")
+            extensions = {"sni_hostname": parsed.hostname} if parsed.scheme == "https" else {}
+            async with client.stream("GET", pinned, headers={"Host": host_header}, extensions=extensions) as resp:
                 if resp.is_redirect and resp.headers.get("location"):
                     current = urllib.parse.urljoin(current, resp.headers["location"])
                     continue

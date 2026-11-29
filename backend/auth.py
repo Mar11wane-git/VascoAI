@@ -1,6 +1,4 @@
 import base64
-import hashlib
-import hmac
 import json
 import os
 import secrets
@@ -10,25 +8,30 @@ from typing import Dict, Any, Optional
 import httpx
 from dotenv import load_dotenv
 
-from backend import db
+from backend import db, security
+from backend.security import MIN_PASSWORD_LENGTH, RateLimited, hash_token  # noqa: F401 (re-exported)
 
 ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
 load_dotenv(ENV_PATH)
 
 SESSION_MAX_IDLE_DAYS = 60
-MIN_PASSWORD_LENGTH = 6
 
-# Built-in Google OAuth 2.0 Desktop/Loopback Client for immediate real Google Sign-In on localhost
-DEFAULT_GOOGLE_CLIENT_ID = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
-DEFAULT_GOOGLE_CLIENT_SECRET = "d-FL95Q19q7MQmFpd7hHD0Ty"
 # Public address of the app (e.g. https://vasco.up.railway.app): OAuth providers redirect back to it.
+# Google and GitHub sign-in use the app's own OAuth clients (GOOGLE_CLIENT_ID/SECRET, GITHUB_CLIENT_ID/SECRET),
+# never another application's credentials.
 APP_URL = (os.getenv("APP_URL", "").strip() or "http://localhost:8000").rstrip("/")
 IS_LOCAL = APP_URL.startswith(("http://localhost", "http://127.0.0.1"))
 GOOGLE_REDIRECT_URI = f"{APP_URL}/api/auth/google/callback"
-
-# Built-in GitHub OAuth 2.0 Public Client ID for official GitHub Device Flow (https://github.com/login/device)
-DEFAULT_GITHUB_DEVICE_CLIENT_ID = "178c6fc778ccc68e1d6a"
 GITHUB_REDIRECT_URI = f"{APP_URL}/api/auth/github/callback"
+
+# Brute force protection for e-mail sign-in.
+LOGIN_WINDOW_S = 15 * 60
+LOGIN_FAILS_PER_ACCOUNT = 8     # wrong passwords on one account before it is locked for the window
+LOGIN_ATTEMPTS_PER_IP = 30      # sign-in attempts from one IP address, any account
+REGISTER_PER_IP_PER_HOUR = 5
+BAD_LOGIN = ("E-mail ou mot de passe incorrect. "
+             "(Compte créé avec Google ou GitHub ? Utilisez le bouton correspondant.)")
+_DUMMY_HASH = security.hash_password("vasco-timing-equalizer")
 
 
 def can_manage_server_keys(user: Dict[str, Any]) -> bool:
@@ -42,25 +45,21 @@ def can_manage_server_keys(user: Dict[str, Any]) -> bool:
 COMPLETED_OAUTH_STATES = db.OAuthStateStore()
 
 
-def _hash_password(password: str, salt: str) -> str:
-    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
-
-
 def verify_password(user_row: Dict[str, Any], password: str) -> bool:
-    expected = user_row.get("password_hash") or ""
-    if not expected:
-        return False
-    return hmac.compare_digest(_hash_password(password, user_row.get("salt") or ""), expected)
+    """Checks a password; a correct one stored with an old scheme is re-hashed with Argon2id."""
+    ok, rehash = security.verify_password_hash(user_row.get("password_hash") or "",
+                                               user_row.get("salt") or "", password)
+    if ok and rehash and user_row.get("id"):
+        db.execute("UPDATE users SET salt='', password_hash=%s WHERE id=%s",
+                   (security.hash_password(password), user_row["id"]))
+    return ok
 
 
 def set_password(user_id: str, new_password: str) -> None:
-    if len(new_password) < MIN_PASSWORD_LENGTH:
-        raise ValueError(f"Le mot de passe doit contenir au moins {MIN_PASSWORD_LENGTH} caractères.")
-    salt = secrets.token_hex(16)
-    db.execute(
-        "UPDATE users SET salt=%s, password_hash=%s WHERE id=%s",
-        (salt, _hash_password(new_password, salt), user_id),
-    )
+    row = get_user_row(user_id) or {}
+    security.check_password_policy(new_password, row.get("email", ""), row.get("name", ""))
+    db.execute("UPDATE users SET salt='', password_hash=%s WHERE id=%s",
+               (security.hash_password(new_password), user_id))
 
 
 def default_avatar(name: str, bg: str = "7c3aed") -> str:
@@ -112,9 +111,9 @@ def _insert_user(user_id: str, email: str, name: str, provider: str, avatar: str
 def create_session(user: Dict[str, Any], login_method: str = "", user_agent: str = "", ip: str = "") -> Dict[str, Any]:
     token = secrets.token_urlsafe(32)
     method = login_method or user.get("provider") or "email"
-    db.execute(
+    db.execute(  # only the token's hash is stored
         "INSERT INTO sessions (token, user_id, user_agent, ip_address, login_method) VALUES (%s,%s,%s,%s,%s)",
-        (token, user["id"], (user_agent or "")[:255], (ip or "")[:64], method),
+        (hash_token(token), user["id"], (user_agent or "")[:255], (ip or "")[:64], method),
     )
     db.execute("UPDATE users SET last_login_at=NOW() WHERE id=%s", (user["id"],))
     log_activity(user["id"], "login", f"Connexion via {method.capitalize()}", ip)
@@ -125,30 +124,39 @@ def create_session(user: Dict[str, Any], login_method: str = "", user_agent: str
 def register_email_user(name: str, email: str, password: str, user_agent: str = "", ip: str = "") -> Dict[str, Any]:
     email_clean = email.strip().lower()
     name_clean = name.strip() or email_clean.split("@")[0].capitalize()
-    if not email_clean or "@" not in email_clean or "." not in email_clean.split("@")[-1]:
+    if not email_clean or "@" not in email_clean or "." not in email_clean.split("@")[-1] or len(email_clean) > 190:
         raise ValueError("Adresse e-mail invalide.")
-    if len(password) < MIN_PASSWORD_LENGTH:
-        raise ValueError(f"Le mot de passe doit contenir au moins {MIN_PASSWORD_LENGTH} caractères.")
+    security.check_password_policy(password, email_clean, name_clean)
+    security.hit("register-ip", ip or "unknown", REGISTER_PER_IP_PER_HOUR, 3600)
     if db.query_one("SELECT id FROM users WHERE email=%s", (email_clean,)):
         raise ValueError("Un compte existe déjà avec cette adresse e-mail. Connectez-vous.")
 
-    salt = secrets.token_hex(16)
     user_id = f"usr_{secrets.token_hex(8)}"
     _insert_user(user_id, email_clean, name_clean, "email", default_avatar(name_clean),
-                 salt=salt, pwd_hash=_hash_password(password, salt))
+                 pwd_hash=security.hash_password(password))
     log_activity(user_id, "register", "Création du compte", ip)
     return create_session({"id": user_id, "provider": "email"}, "email", user_agent, ip)
 
 
 def login_email_user(email: str, password: str, user_agent: str = "", ip: str = "") -> Dict[str, Any]:
+    """E-mail sign-in. Same message whether the account exists or not, and a lock after repeated failures."""
     email_clean = email.strip().lower()
+    security.hit("login-ip", ip or "unknown", LOGIN_ATTEMPTS_PER_IP, LOGIN_WINDOW_S)
+    if security.count("login-fail", email_clean, LOGIN_WINDOW_S) >= LOGIN_FAILS_PER_ACCOUNT:
+        raise RateLimited(security.remaining_window(LOGIN_WINDOW_S),
+                          "Trop de tentatives de connexion sur ce compte.")
     user = db.query_one("SELECT * FROM users WHERE email=%s", (email_clean,))
-    if not user:
-        raise ValueError("Aucun compte trouvé avec cet e-mail.")
-    if user.get("provider") in ("google", "github") and not user.get("password_hash"):
-        raise ValueError(f"Ce compte a été créé via {user['provider'].capitalize()}. Utilisez l'icône {user['provider'].capitalize()}.")
-    if not verify_password(user, password):
-        raise ValueError("Mot de passe incorrect.")
+    if user and user.get("password_hash"):
+        ok = verify_password(user, password)
+    else:
+        security.verify_password_hash(_DUMMY_HASH, "", password)  # same timing as a real check
+        ok = False
+    if not ok:
+        security.hit("login-fail", email_clean, 10**9, LOGIN_WINDOW_S)
+        if user:
+            log_activity(user["id"], "login_failed", "Échec de connexion", ip)
+        raise ValueError(BAD_LOGIN)
+    security.reset("login-fail", email_clean, LOGIN_WINDOW_S)
     return create_session(user, "email", user_agent, ip)
 
 
@@ -185,27 +193,32 @@ def oauth_upsert_user(
     return create_session({"id": user_id, "provider": provider}, provider)
 
 
-def get_user_by_token(token: str) -> Optional[Dict[str, Any]]:
-    if not token:
-        return None
-    row = db.query_one(
-        """SELECT u.*, s.last_seen_at AS session_seen FROM sessions s
+_SESSION_SQL = """SELECT u.*, s.last_seen_at AS session_seen FROM sessions s
            JOIN users u ON u.id = s.user_id
-           WHERE s.token=%s AND s.last_seen_at > NOW() - INTERVAL %s DAY""",
-        (token, SESSION_MAX_IDLE_DAYS),
-    )
-    if not row:
+           WHERE s.token=%s AND s.last_seen_at > NOW() - INTERVAL %s DAY"""
+
+
+def get_user_by_token(token: str) -> Optional[Dict[str, Any]]:
+    if not token or len(token) > 128:
         return None
+    hashed = hash_token(token)
+    row = db.query_one(_SESSION_SQL, (hashed, SESSION_MAX_IDLE_DAYS))
+    if not row:
+        # Sessions created before tokens were hashed: accept once, then store the hash instead.
+        row = db.query_one(_SESSION_SQL, (token, SESSION_MAX_IDLE_DAYS))
+        if not row:
+            return None
+        db.execute("UPDATE sessions SET token=%s WHERE token=%s", (hashed, token))
     db.execute(
         "UPDATE sessions SET last_seen_at=NOW() WHERE token=%s AND last_seen_at < NOW() - INTERVAL 5 MINUTE",
-        (token,),
+        (hashed,),
     )
     return public_user(row)
 
 
 def logout_token(token: str) -> None:
-    if token:
-        db.execute("DELETE FROM sessions WHERE token=%s", (token,))
+    if token and len(token) <= 128:
+        db.execute("DELETE FROM sessions WHERE token IN (%s, %s)", (hash_token(token), token))
 
 
 # =====================================================================
@@ -229,8 +242,6 @@ def get_google_oauth_credentials() -> tuple[str, str]:
     csec = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
     if cid and csec:
         return cid, csec
-    if IS_LOCAL:
-        return DEFAULT_GOOGLE_CLIENT_ID, DEFAULT_GOOGLE_CLIENT_SECRET
     raise ValueError(GOOGLE_NOT_CONFIGURED)
 
 
@@ -275,7 +286,8 @@ async def exchange_google_code_for_session(code: str, state: str = "") -> Dict[s
             },
         )
         if token_resp.status_code != 200:
-            raise ValueError(f"Erreur Google OAuth Token ({token_resp.status_code}): {token_resp.text}")
+            print(f"[Vasco] Google OAuth token error {token_resp.status_code}: {security.redact(token_resp.text[:500])}")
+            raise ValueError(f"Connexion Google refusée ({token_resp.status_code}). Réessayez.")
 
         token_data = token_resp.json()
         access_token = token_data.get("access_token", "")
@@ -296,6 +308,8 @@ async def exchange_google_code_for_session(code: str, state: str = "") -> Dict[s
         email = profile.get("email", "")
         if not email:
             raise ValueError("Impossible de récupérer l'adresse e-mail depuis le compte Google.")
+        if profile.get("email_verified") is False or str(profile.get("email_verified")).lower() == "false":
+            raise ValueError("Cette adresse Google n'est pas vérifiée.")
 
         name = profile.get("name") or profile.get("given_name") or email.split("@")[0]
         picture = profile.get("picture", "")
@@ -308,13 +322,8 @@ async def exchange_google_code_for_session(code: str, state: str = "") -> Dict[s
             avatar=picture,
             provider_uid=sub,
         )
-        if state:
-            COMPLETED_OAUTH_STATES[state] = {
-                "status": "completed",
-                "token": session["token"],
-                "user": session["user"],
-                "timestamp": time.time(),
-            }
+        if state:  # the polling page only learns that it finished; the session travels in a cookie
+            COMPLETED_OAUTH_STATES[state] = {"status": "completed", "timestamp": time.time()}
         return session
 
 
@@ -366,10 +375,12 @@ async def fetch_github_user_with_token(access_token: str, state: str = "") -> Di
                 if e_resp.status_code == 200:
                     emails = e_resp.json()
                     if isinstance(emails, list) and emails:
+                        # Only a verified address may match an existing Vasco account (an unverified
+                        # one could be someone else's e-mail and would hand over their account).
                         primary = next((e for e in emails if e.get("primary") and e.get("verified")), None)
                         if not primary:
-                            primary = next((e for e in emails if e.get("verified")), emails[0])
-                        email = primary.get("email", "")
+                            primary = next((e for e in emails if e.get("verified")), None)
+                        email = (primary or {}).get("email", "")
             except Exception:
                 pass
 
@@ -385,12 +396,7 @@ async def fetch_github_user_with_token(access_token: str, state: str = "") -> Di
             provider_uid=gh_id,
         )
         if state:
-            COMPLETED_OAUTH_STATES[state] = {
-                "status": "completed",
-                "token": session["token"],
-                "user": session["user"],
-                "timestamp": time.time(),
-            }
+            COMPLETED_OAUTH_STATES[state] = {"status": "completed", "timestamp": time.time()}
         return session
 
 
@@ -410,7 +416,7 @@ async def exchange_github_code_for_session(code: str, state: str = "") -> Dict[s
         data = resp.json()
         access_token = data.get("access_token", "")
         if not access_token:
-            raise ValueError(f"Erreur GitHub OAuth: {data.get('error_description') or data}")
+            raise ValueError(f"Erreur GitHub OAuth : {data.get('error_description') or data.get('error') or 'refus'}")
         return await fetch_github_user_with_token(access_token, state=state)
 
 
@@ -419,9 +425,7 @@ async def start_github_device_flow() -> Dict[str, Any]:
     load_dotenv(ENV_PATH, override=True)
     cid = os.getenv("GITHUB_CLIENT_ID", "").strip()
     if not cid:
-        if not IS_LOCAL:
-            raise ValueError(GITHUB_NOT_CONFIGURED)
-        cid = DEFAULT_GITHUB_DEVICE_CLIENT_ID
+        raise ValueError(GITHUB_NOT_CONFIGURED)
     async with httpx.AsyncClient(timeout=12.0) as client:
         resp = await client.post(
             "https://github.com/login/device/code",
@@ -446,7 +450,9 @@ async def start_github_device_flow() -> Dict[str, Any]:
 async def poll_github_device_flow(device_code: str) -> Dict[str, Any]:
     """Polls GitHub OAuth token endpoint until the user authorizes the device on github.com."""
     load_dotenv(ENV_PATH, override=True)
-    cid = os.getenv("GITHUB_CLIENT_ID", "").strip() or DEFAULT_GITHUB_DEVICE_CLIENT_ID
+    cid = os.getenv("GITHUB_CLIENT_ID", "").strip()
+    if not cid:
+        raise ValueError(GITHUB_NOT_CONFIGURED)
     async with httpx.AsyncClient(timeout=12.0) as client:
         resp = await client.post(
             "https://github.com/login/oauth/access_token",

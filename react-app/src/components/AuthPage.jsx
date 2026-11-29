@@ -10,6 +10,13 @@ const FEATURES = [
   { icon: Languages, label: 'Darija · FR · AR · EN' },
 ];
 
+// Unguessable id tying the OAuth popup to this page (the server also binds it to this browser).
+function newStateId() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return 'st_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 export default function AuthPage({ onAuthSuccess }) {
   const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [name, setName] = useState('');
@@ -33,15 +40,30 @@ export default function AuthPage({ onAuthSuccess }) {
     }
   };
 
+  // The OAuth popup sets the session cookie itself; here we only read who is now signed in.
+  const finishSignIn = async () => {
+    clearPolling();
+    setOauthWaiting('');
+    setGhDevice(null);
+    try {
+      const res = await fetch('/api/auth/me', { method: 'POST', credentials: 'same-origin' });
+      const data = await res.json();
+      if (res.ok && data.user) onAuthSuccess(data.user);
+      else setError(data.detail || 'Connexion interrompue. Réessayez.');
+    } catch (_) {
+      setError('Impossible de contacter le serveur Vasco.');
+    }
+  };
+  const finishRef = useRef(finishSignIn);
+  finishRef.current = finishSignIn;
+
   useEffect(() => {
     const handleMessage = (event) => {
+      if (event.origin !== window.location.origin) return; // only our own OAuth popup
       const data = event.data;
       if (!data || typeof data !== 'object') return;
-      if (data.type === 'VASCO_OAUTH_SUCCESS' && data.token && data.user) {
-        clearPolling();
-        setOauthWaiting('');
-        setGhDevice(null);
-        onAuthSuccess(data.user, data.token);
+      if (data.type === 'VASCO_OAUTH_SUCCESS') {
+        finishRef.current();
       } else if (data.type === 'VASCO_OAUTH_ERROR') {
         clearPolling();
         setOauthWaiting('');
@@ -65,6 +87,7 @@ export default function AuthPage({ onAuthSuccess }) {
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
@@ -72,7 +95,7 @@ export default function AuthPage({ onAuthSuccess }) {
       if (!res.ok) {
         setError(data.detail || "Erreur d'authentification.");
       } else {
-        onAuthSuccess(data.user, data.token);
+        onAuthSuccess(data.user);
       }
     } catch (_) {
       setError('Impossible de contacter le serveur Vasco.');
@@ -87,10 +110,8 @@ export default function AuthPage({ onAuthSuccess }) {
       try {
         const res = await fetch(`/api/auth/oauth/status?state=${encodeURIComponent(stateId)}`);
         const data = await res.json();
-        if (data.status === 'completed' && data.token && data.user) {
-          clearPolling();
-          setOauthWaiting('');
-          onAuthSuccess(data.user, data.token);
+        if (data.status === 'completed') {
+          finishRef.current();
         } else if (data.status === 'error') {
           clearPolling();
           setOauthWaiting('');
@@ -104,7 +125,7 @@ export default function AuthPage({ onAuthSuccess }) {
   const handleRealGoogleLogin = () => {
     setError('');
     setOauthWaiting('google');
-    const stateId = 'st_' + Math.random().toString(36).slice(2) + '_' + Date.now();
+    const stateId = newStateId();
     const width = 520;
     const height = 640;
     const left = window.screenX + (window.outerWidth - width) / 2;
@@ -123,7 +144,7 @@ export default function AuthPage({ onAuthSuccess }) {
   const handleRealGitHubLogin = async () => {
     setError('');
     setOauthWaiting('github');
-    const stateId = 'st_' + Math.random().toString(36).slice(2) + '_' + Date.now();
+    const stateId = newStateId();
 
     try {
       const res = await fetch(`/api/auth/github/device/start?state=${encodeURIComponent(stateId)}`, {
@@ -173,18 +194,19 @@ export default function AuthPage({ onAuthSuccess }) {
         try {
           const pollRes = await fetch('/api/auth/github/device/poll', {
             method: 'POST',
+            credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ device_code: data.device_code }),
           });
           const pollData = await pollRes.json();
-          if (pollRes.ok && pollData.status === 'completed' && pollData.token && pollData.user) {
+          if (pollRes.ok && pollData.status === 'completed' && pollData.user) {
             clearPolling();
             setGhDevice(null);
             setOauthWaiting('');
             if (popupRef.current && !popupRef.current.closed) {
               try { popupRef.current.close(); } catch (_) {}
             }
-            onAuthSuccess(pollData.user, pollData.token);
+            onAuthSuccess(pollData.user);
           } else if (!pollRes.ok) {
             clearPolling();
             setGhDevice(null);
@@ -354,9 +376,12 @@ export default function AuthPage({ onAuthSuccess }) {
             <label>Mot de passe</label>
             <input
               type="password"
-              placeholder="••••••••"
+              placeholder={mode === 'register' ? '8 caractères minimum' : '••••••••'}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
+              autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+              minLength={mode === 'register' ? 8 : undefined}
+              maxLength={128}
               required
             />
           </div>

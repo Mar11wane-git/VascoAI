@@ -1,5 +1,8 @@
+from tests.conftest import PASSWORD
+
+
 def test_register_then_login(client, user):
-    r = client.post("/api/auth/login", json={"email": user["email"], "password": "secret123"})
+    r = client.post("/api/auth/login", json={"email": user["email"], "password": PASSWORD})
     assert r.status_code == 200
     assert r.json()["user"]["id"] == user["user"]["id"]
 
@@ -10,7 +13,7 @@ def test_wrong_password_is_rejected(client, user):
 
 
 def test_duplicate_email_is_rejected(client, user):
-    r = client.post("/api/auth/register", json={"name": "X", "email": user["email"], "password": "secret123"})
+    r = client.post("/api/auth/register", json={"name": "X", "email": user["email"], "password": PASSWORD})
     assert r.status_code == 400
 
 

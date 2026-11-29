@@ -1,12 +1,9 @@
 // Authenticated API helpers for the Vasco backend.
-
-export function authHeaders(extra = {}) {
-  const token = localStorage.getItem('vasco_auth_token') || '';
-  return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
-}
+// The session is an HttpOnly cookie set by the server: page scripts never see the token,
+// and same-origin requests carry it automatically.
 
 export function apiFetch(url, options = {}) {
-  return fetch(url, { ...options, headers: authHeaders(options.headers || {}) });
+  return fetch(url, { credentials: 'same-origin', ...options });
 }
 
 /**

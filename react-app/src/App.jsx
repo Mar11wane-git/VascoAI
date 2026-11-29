@@ -81,7 +81,6 @@ export default function App() {
       return null;
     }
   });
-  const [authToken, setAuthToken] = useState(() => localStorage.getItem('vasco_auth_token') || '');
   const [authChecking, setAuthChecking] = useState(true);
 
   // UI & Theme State
@@ -198,36 +197,28 @@ export default function App() {
     localStorage.setItem('vasco_theme', theme);
   }, [theme]);
 
-  // Verify existing auth session or OAuth redirect token on startup
+  // Verify the session (HttpOnly cookie) on startup
   useEffect(() => {
     async function verifySession() {
-      const params = new URLSearchParams(window.location.search);
-      const urlOauthToken = params.get('oauth_token');
-      const tokenToVerify = urlOauthToken || authToken;
-      if (urlOauthToken) {
-        window.history.replaceState({}, document.title, '/');
+      if (window.location.search.includes('oauth_token=')) {
+        window.history.replaceState({}, document.title, '/'); // old sign-in links: never keep a token in the URL
       }
-      if (!tokenToVerify) {
-        setUser(null);
-        setAuthChecking(false);
-        return;
-      }
+      // Browsers signed in before the session cookie still hold the token here: hand it over once.
+      const legacyToken = localStorage.getItem('vasco_auth_token') || '';
       try {
         const res = await fetch('/api/auth/me', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token: tokenToVerify }),
+          body: JSON.stringify(legacyToken ? { token: legacyToken } : {}),
         });
+        if (legacyToken && (res.ok || res.status === 401)) localStorage.removeItem('vasco_auth_token');
         if (res.ok) {
           const data = await res.json();
           setUser(data.user);
-          setAuthToken(tokenToVerify);
-          localStorage.setItem('vasco_auth_token', tokenToVerify);
           localStorage.setItem('vasco_user', JSON.stringify(data.user));
-        } else {
+        } else if (res.status === 401) {
           setUser(null);
-          setAuthToken('');
-          localStorage.removeItem('vasco_auth_token');
           localStorage.removeItem('vasco_user');
         }
       } catch (_) {
@@ -428,10 +419,8 @@ export default function App() {
   };
 
   // Auth Handlers (Login & Logout)
-  const handleAuthSuccess = (loggedUser, token) => {
+  const handleAuthSuccess = (loggedUser) => {
     setUser(loggedUser);
-    setAuthToken(token);
-    localStorage.setItem('vasco_auth_token', token);
     localStorage.setItem('vasco_user', JSON.stringify(loggedUser));
     showToast(`👋 Bienvenue sur Vasco AI, ${loggedUser.name} !`);
   };
@@ -444,16 +433,9 @@ export default function App() {
       activeAudioRef.current = null;
     }
     try {
-      if (authToken) {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token: authToken }),
-        });
-      }
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
     } catch (_) {}
     setUser(null);
-    setAuthToken('');
     localStorage.removeItem('vasco_auth_token');
     localStorage.removeItem('vasco_user');
   };

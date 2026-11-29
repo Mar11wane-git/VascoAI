@@ -76,10 +76,32 @@ react-app/src/
 
 ## 🔒 Sécurité
 
-- Les endpoints de l'agent, de l'upload, du TTS et des clés API exigent une session (`Authorization: Bearer`).
-- Le HTML produit par le modèle est assaini (DOMPurify) avant affichage.
-- `fetch_url` refuse localhost, les réseaux privés et les adresses de métadonnées cloud, à chaque redirection.
-- Les outils désactivés sont refusés à l'exécution, même si le modèle tente de les appeler.
+- **Session** : cookie `HttpOnly` + `SameSite=Lax` (+ `Secure` en HTTPS), jamais lisible par le JavaScript de
+  la page ni placé dans une URL. En base, seul le **hash SHA-256** du jeton est stocké. Les clients API peuvent
+  aussi envoyer `Authorization: Bearer`.
+- **Mots de passe** : **Argon2id** (les anciens hash PBKDF2 sont convertis à la connexion suivante),
+  8 à 128 caractères, mots de passe courants et e-mail/nom refusés.
+- **Brute force et abus** (compteurs en base, partagés entre instances serverless) : compte verrouillé 15 min
+  après 8 mauvais mots de passe, 30 tentatives de connexion / 15 min par IP, 5 inscriptions / h par IP, et un
+  budget par utilisateur pour l'agent, la voix, le TTS, l'upload et les actions sensibles (réponse `429`).
+- **OAuth** (Google, GitHub, avec les clients OAuth de l'application uniquement) : le `state` est lié au
+  navigateur par un cookie et vérifié au retour ; la popup prévient seulement la page Vasco (même origine) et
+  ne transmet aucun jeton ; seules les adresses e-mail vérifiées sont acceptées.
+- **CORS** limité à l'origine de l'application (`APP_URL`, plus `CORS_ORIGINS`), requêtes venant d'un autre
+  site refusées (CSRF), en-têtes `X-Frame-Options`, `nosniff`, `Referrer-Policy`, `HSTS`.
+- **Uploads** : 10 fichiers et 15 Mo par fichier au maximum, corps de requête limité à 25 Mo.
+- **`fetch_url` (SSRF)** : seulement http(s) public sur les ports 80/443/8080/8443, sans identifiants ; chaque
+  adresse résolue doit être publique (réseaux privés, localhost, métadonnées cloud, CGNAT, IPv4 cachée dans
+  IPv6 refusés) et la connexion se fait sur l'adresse vérifiée (pas de DNS rebinding), à chaque redirection.
+- **`run_python`** n'est pas un vrai bac à sable : il ne peut être activé (`AGENT_CODE_EXECUTION=true`) que sur
+  une installation locale, jamais sur un serveur public.
+- **Clés API** : uniquement dans `.env` / les variables Vercel ; `/api/models` dit seulement si une clé est
+  configurée ; les messages d'erreur sont nettoyés de toute clé avant d'être envoyés au navigateur.
+- Le HTML produit par le modèle est assaini (DOMPurify) avant affichage, et les outils désactivés sont refusés
+  à l'exécution, même si le modèle tente de les appeler.
+
+Connexion Google/GitHub en local : ajoutez `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` (et/ou `GITHUB_CLIENT_ID`/
+`GITHUB_CLIENT_SECRET`) dans `.env`, avec `http://localhost:8000/api/auth/google/callback` comme URL de redirection.
 
 ## Base de données MySQL
 

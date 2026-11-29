@@ -2,7 +2,11 @@ import base64
 import contextlib
 import json
 import os
+import re
+import secrets
+import urllib.parse
 from html import escape as html_escape
+from http.cookies import SimpleCookie
 
 import httpx
 from contextlib import asynccontextmanager
@@ -13,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response, RedirectResponse, HTMLResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel
+from starlette.datastructures import MutableHeaders
 
 from backend.file_processor import process_uploaded_file
 from backend.web_search import (
@@ -38,7 +43,12 @@ from backend.auth import (
     poll_github_device_flow,
     can_manage_server_keys,
     COMPLETED_OAUTH_STATES,
+    APP_URL,
+    IS_LOCAL,
+    SESSION_MAX_IDLE_DAYS,
 )
+from backend import security
+from backend.security import RateLimited
 from backend.ai_providers import (
     PROVIDERS_CATALOG,
     get_api_keys_status,
@@ -70,13 +80,96 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+def _allowed_origins() -> List[str]:
+    """The browser app is served by this same server, so cross-origin calls are only needed for
+    extra front-ends listed in CORS_ORIGINS (and the Vite dev server on a local install)."""
+    origins = {APP_URL}
+    origins |= {o.strip().rstrip("/") for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()}
+    if IS_LOCAL:
+        origins |= {"http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000", "http://127.0.0.1:8000"}
+    return sorted(origins)
+
+
+ALLOWED_ORIGINS = _allowed_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+SESSION_COOKIE = "vasco_session"
+OAUTH_STATE_COOKIE = "vasco_oauth_state"
+MAX_REQUEST_BYTES = 25 * 1024 * 1024
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(self), microphone=(self), geolocation=(), payment=()",
+    "Content-Security-Policy": "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+}
+
+
+def _host_of(origin: str) -> str:
+    return urllib.parse.urlparse(origin).netloc.lower()
+
+
+def _same_site_origin(headers: Dict[str, str], origin: str) -> bool:
+    host = (headers.get("x-forwarded-host") or headers.get("host") or "").split(",")[0].strip().lower()
+    return _host_of(origin) == host or origin.rstrip("/") in ALLOWED_ORIGINS
+
+
+def _cookie_value(cookie_header: str, name: str) -> str:
+    jar = SimpleCookie()
+    with contextlib.suppress(Exception):
+        jar.load(cookie_header or "")
+    return jar[name].value if name in jar else ""
+
+
+class SecurityMiddleware:
+    """Pure ASGI (keeps SSE streaming and disconnect detection intact):
+    - refuses request bodies over MAX_REQUEST_BYTES
+    - refuses state-changing requests authenticated by the session cookie from another site (CSRF)
+    - adds security headers to every response."""
+
+    def __init__(self, app_):
+        self.app = app_
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        if scope["method"] in UNSAFE_METHODS:
+            try:
+                size = int(headers.get("content-length") or 0)
+            except ValueError:
+                size = 0
+            if size > MAX_REQUEST_BYTES:
+                return await JSONResponse(status_code=413, content={"detail": "Requête trop volumineuse."})(
+                    scope, receive, send)
+            origin = headers.get("origin", "")
+            uses_cookie = "authorization" not in headers and _cookie_value(headers.get("cookie", ""), SESSION_COOKIE)
+            if origin and uses_cookie and not _same_site_origin(headers, origin):
+                return await JSONResponse(status_code=403, content={"detail": "Origine non autorisée."})(
+                    scope, receive, send)
+        https = (headers.get("x-forwarded-proto") or scope.get("scheme", "")).split(",")[0].strip() == "https"
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                out = MutableHeaders(scope=message)
+                for k, v in SECURITY_HEADERS.items():
+                    if k not in out:
+                        out[k] = v
+                if https:
+                    out["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+app.add_middleware(SecurityMiddleware)
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
 
@@ -89,26 +182,75 @@ async def database_error_handler(_request: Request, exc: db.DatabaseError):
     return JSONResponse(status_code=503, content={"detail": DB_UNAVAILABLE})
 
 
-def bearer_token(authorization: Optional[str] = Header(default=None)) -> str:
+@app.exception_handler(RateLimited)
+async def rate_limited_handler(_request: Request, exc: RateLimited):
+    return JSONResponse(status_code=429, content={"detail": str(exc)}, headers={"Retry-After": str(exc.retry_after)})
+
+
+def _is_https(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    return proto.split(",")[0].strip() == "https"
+
+
+def set_session_cookie(response: Response, request: Request, token: str) -> None:
+    """The session lives in an HttpOnly cookie: page scripts (and so an XSS) can't read it."""
+    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_MAX_IDLE_DAYS * 86400, path="/",
+                        httponly=True, secure=_is_https(request), samesite="lax")
+
+
+def clear_session_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, secure=_is_https(request), samesite="lax")
+
+
+def _browser_session(session: Dict[str, Any], response: Response, request: Request) -> Dict[str, Any]:
+    """Puts the new session in the cookie and returns what the page needs (never the token)."""
+    set_session_cookie(response, request, session["token"])
+    return {"user": session["user"]}
+
+
+def session_token(request: Request, authorization: Optional[str] = Header(default=None)) -> str:
+    """`Authorization: Bearer <token>` (API clients) or the HttpOnly session cookie (the web app)."""
     if authorization and authorization.lower().startswith("bearer "):
         return authorization[7:].strip()
-    return ""
+    return request.cookies.get(SESSION_COOKIE, "")
 
 
-def require_user(token: str = Depends(bearer_token)) -> Dict[str, Any]:
-    """Resolves the session from an `Authorization: Bearer <token>` header."""
+def require_user(token: str = Depends(session_token)) -> Dict[str, Any]:
     user = get_user_by_token(token)
     if not user:
         raise HTTPException(status_code=401, detail="Session expirée ou invalide. Reconnectez-vous.")
     return user
 
 
+def client_ip(request: Request) -> str:
+    return security.client_ip(request.headers, request.client.host if request.client else None)
+
+
 def client_info(request: Request) -> Dict[str, str]:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    return {
-        "user_agent": request.headers.get("user-agent", ""),
-        "ip": forwarded or (request.client.host if request.client else ""),
-    }
+    return {"user_agent": request.headers.get("user-agent", ""), "ip": client_ip(request)}
+
+
+def rate_limit(name: str, limit: int, window_s: int):
+    """Dependency: signed-in user, at most `limit` calls of this kind per window."""
+    def dependency(user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
+        security.hit(name, user["id"], limit, window_s)
+        return user
+    return dependency
+
+
+def ip_rate_limit(name: str, limit: int, window_s: int):
+    """Dependency for public endpoints: at most `limit` calls per client IP per window."""
+    def dependency(request: Request) -> None:
+        security.hit(name, client_ip(request), limit, window_s)
+    return dependency
+
+
+# Per-user budgets (10-minute windows) for the expensive endpoints.
+AI_LIMIT = rate_limit("ai", 60, 600)
+VOICE_LIMIT = rate_limit("voice", 150, 600)
+TTS_LIMIT = rate_limit("tts", 200, 600)
+UPLOAD_LIMIT = rate_limit("upload", 60, 600)
+SENSITIVE_LIMIT = rate_limit("sensitive", 6, 900)  # password change, account deletion
 
 
 class ChatMessage(BaseModel):
@@ -165,10 +307,6 @@ class AuthLoginRequest(BaseModel):
     password: str
 
 
-class AuthTokenRequest(BaseModel):
-    token: str
-
-
 class GitHubDevicePollRequest(BaseModel):
     device_code: str
 
@@ -183,15 +321,18 @@ class ApiKeysUpdateRequest(BaseModel):
     OLLAMA_BASE_URL: Optional[str] = None
 
 
-def _render_oauth_popup_html(session: Optional[Dict[str, Any]] = None, error: str = "") -> HTMLResponse:
-    """Renders an HTML page inside the OAuth popup that notifies the parent React window and closes itself."""
+def _render_oauth_popup_html(session: Optional[Dict[str, Any]] = None, error: str = "",
+                             request: Optional[Request] = None) -> HTMLResponse:
+    """Page shown in the OAuth popup. On success the session is set as an HttpOnly cookie here; the page
+    only tells the Vasco window (same origin, never "*") that sign-in finished — no token in the message."""
+    error = security.redact(error)
     if error:
         payload = {"type": "VASCO_OAUTH_ERROR", "error": error}
         title = "Erreur d'authentification"
         subtitle = error
         color = "#ef4444"
     else:
-        payload = {"type": "VASCO_OAUTH_SUCCESS", "token": session["token"], "user": session["user"]}
+        payload = {"type": "VASCO_OAUTH_SUCCESS"}
         title = f"Connecté en tant que {session['user']['name']}"
         subtitle = f"Compte vérifié ({session['user']['email']}). Redirection vers Vasco..."
         color = "#10b981"
@@ -236,29 +377,28 @@ def _render_oauth_popup_html(session: Optional[Dict[str, Any]] = None, error: st
     (function() {{
       const data = {payload_json};
       try {{
-        if (data.type === "VASCO_OAUTH_SUCCESS") {{
-          localStorage.setItem("vasco_auth_token", data.token);
-          localStorage.setItem("vasco_auth_user", JSON.stringify(data.user));
-        }}
-      }} catch (e) {{}}
-      try {{
         if (window.opener && !window.opener.closed) {{
-          window.opener.postMessage(data, "*");
+          window.opener.postMessage(data, window.location.origin);
         }}
       }} catch (e) {{}}
       setTimeout(function() {{
         // Google's pages cut the link to the opener: then this tab can't close itself,
-        // so it continues to Vasco instead (an error stays visible with a link back).
+        // so it continues to Vasco instead (signed in by the cookie; an error stays visible).
         if (window.opener) window.close();
         if (!window.closed && data.type === "VASCO_OAUTH_SUCCESS") {{
-          window.location.href = "/?oauth_token=" + encodeURIComponent(data.token);
+          window.location.href = "/";
         }}
       }}, 500);
     }})();
   </script>
 </body>
 </html>"""
-    return HTMLResponse(content=html)
+    response = HTMLResponse(content=html)
+    if request is not None:
+        response.delete_cookie(OAUTH_STATE_COOKIE, path="/api/auth")
+        if session:
+            set_session_cookie(response, request, session["token"])
+    return response
 
 
 async def _installed_ollama_models() -> Optional[List[Dict[str, Any]]]:
@@ -328,132 +468,160 @@ async def list_models():
 
 
 @app.post("/api/auth/register")
-def api_register(req: AuthRegisterRequest, request: Request):
+def api_register(req: AuthRegisterRequest, request: Request, response: Response):
     try:
-        return register_email_user(req.name, req.email, req.password, **client_info(request))
+        session = register_email_user(req.name, req.email, req.password, **client_info(request))
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+    return _browser_session(session, response, request)
 
 
 @app.post("/api/auth/login")
-def api_login(req: AuthLoginRequest, request: Request):
+def api_login(req: AuthLoginRequest, request: Request, response: Response):
     try:
-        return login_email_user(req.email, req.password, **client_info(request))
+        session = login_email_user(req.email, req.password, **client_info(request))
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+    return _browser_session(session, response, request)
 
 
 # =====================================================================
-# REAL GOOGLE OAUTH 2.0 ENDPOINTS
+# OAUTH 2.0 (Google, GitHub)
+# The popup's `state` is bound to this browser by an HttpOnly cookie and checked on the callback:
+# a sign-in link started elsewhere (login CSRF, or someone polling a state they made up) goes nowhere.
 # =====================================================================
+
+STATE_RE = re.compile(r"^[A-Za-z0-9_\-]{16,120}$")
+
+
+def _oauth_redirect(url: str, state: str, request: Request) -> RedirectResponse:
+    response = RedirectResponse(url=url)
+    response.set_cookie(OAUTH_STATE_COOKIE, state, max_age=900, path="/api/auth",
+                        httponly=True, secure=_is_https(request), samesite="lax")
+    return response
+
+
+def _check_state(request: Request, state: str) -> bool:
+    cookie = request.cookies.get(OAUTH_STATE_COOKIE, "")
+    return bool(state and cookie) and secrets.compare_digest(cookie, state)
+
+
+def _oauth_failed(state: str, message: str, request: Request) -> HTMLResponse:
+    message = security.redact(message)
+    if state and STATE_RE.match(state):
+        with contextlib.suppress(db.DatabaseError):
+            COMPLETED_OAUTH_STATES[state] = {"status": "error", "error": message}
+    return _render_oauth_popup_html(error=message, request=request)
+
+
+async def _oauth_callback(request: Request, code: Optional[str], state: str, error: Optional[str],
+                          provider: str, exchange) -> HTMLResponse:
+    if error or not code:
+        return _oauth_failed(state, error or f"Connexion {provider} annulée.", request)
+    if not _check_state(request, state):
+        return _oauth_failed(state, "Lien de connexion expiré ou ouvert dans un autre navigateur. Réessayez.", request)
+    try:
+        session = await exchange(code=code, state=state)
+    except Exception as e:
+        return _oauth_failed(state, DB_UNAVAILABLE if isinstance(e, db.DatabaseError) else str(e), request)
+    return _render_oauth_popup_html(session=session, request=request)
+
 
 @app.get("/api/auth/google/login")
-async def api_google_login(state: str = ""):
-    """Redirects user to official Google OAuth 2.0 account chooser (accounts.google.com)."""
+async def api_google_login(request: Request, state: str = ""):
+    """Redirects to Google's account chooser."""
+    if not STATE_RE.match(state):
+        return _render_oauth_popup_html(error="Demande de connexion invalide.", request=request)
     try:
         url = build_google_authorize_url(state=state)
     except ValueError as ve:
-        if state:
-            with contextlib.suppress(db.DatabaseError):
-                COMPLETED_OAUTH_STATES[state] = {"status": "error", "error": str(ve)}
-        return _render_oauth_popup_html(error=str(ve))
-    return RedirectResponse(url=url)
+        return _oauth_failed(state, str(ve), request)
+    return _oauth_redirect(url, state, request)
 
 
 @app.get("/api/auth/google/callback")
-async def api_google_callback(code: Optional[str] = None, state: str = "", error: Optional[str] = None):
-    """Handles callback from Google OAuth 2.0, exchanges code for real Google profile, and creates session."""
-    if error or not code:
-        err_msg = error or "Connexion Google annulée."
-        if state:
-            with contextlib.suppress(db.DatabaseError):
-                COMPLETED_OAUTH_STATES[state] = {"status": "error", "error": err_msg}
-        return _render_oauth_popup_html(error=err_msg)
-    try:
-        session = await exchange_google_code_for_session(code=code, state=state)
-        return _render_oauth_popup_html(session=session)
-    except Exception as e:
-        msg = DB_UNAVAILABLE if isinstance(e, db.DatabaseError) else str(e)
-        if state:
-            with contextlib.suppress(db.DatabaseError):
-                COMPLETED_OAUTH_STATES[state] = {"status": "error", "error": msg}
-        return _render_oauth_popup_html(error=msg)
+async def api_google_callback(request: Request, code: Optional[str] = None, state: str = "",
+                              error: Optional[str] = None):
+    return await _oauth_callback(request, code, state, error, "Google", exchange_google_code_for_session)
 
-
-# =====================================================================
-# REAL GITHUB OAUTH 2.0 ENDPOINTS (Web Flow + Official Device Flow)
-# =====================================================================
 
 @app.get("/api/auth/github/login")
-async def api_github_login(state: str = ""):
-    """Redirects to GitHub OAuth 2.0 authorize page if GITHUB_CLIENT_ID & SECRET are configured."""
+async def api_github_login(request: Request, state: str = ""):
+    """Redirects to GitHub's authorize page if GITHUB_CLIENT_ID & SECRET are configured."""
+    if not STATE_RE.match(state):
+        return _render_oauth_popup_html(error="Demande de connexion invalide.", request=request)
     url = build_github_authorize_url(state=state)
     if not url:
         raise HTTPException(status_code=400, detail="Utilisez /api/auth/github/device/start pour le flux OAuth GitHub.")
-    return RedirectResponse(url=url)
+    return _oauth_redirect(url, state, request)
 
 
 @app.get("/api/auth/github/callback")
-async def api_github_callback(code: Optional[str] = None, state: str = "", error: Optional[str] = None):
-    if error or not code:
-        err_msg = error or "Connexion GitHub annulée."
-        if state:
-            with contextlib.suppress(db.DatabaseError):
-                COMPLETED_OAUTH_STATES[state] = {"status": "error", "error": err_msg}
-        return _render_oauth_popup_html(error=err_msg)
-    try:
-        session = await exchange_github_code_for_session(code=code, state=state)
-        return _render_oauth_popup_html(session=session)
-    except Exception as e:
-        msg = DB_UNAVAILABLE if isinstance(e, db.DatabaseError) else str(e)
-        if state:
-            with contextlib.suppress(db.DatabaseError):
-                COMPLETED_OAUTH_STATES[state] = {"status": "error", "error": msg}
-        return _render_oauth_popup_html(error=msg)
+async def api_github_callback(request: Request, code: Optional[str] = None, state: str = "",
+                              error: Optional[str] = None):
+    return await _oauth_callback(request, code, state, error, "GitHub", exchange_github_code_for_session)
 
 
-@app.post("/api/auth/github/device/start")
+@app.post("/api/auth/github/device/start", dependencies=[Depends(ip_rate_limit("gh-device", 20, 600))])
 async def api_github_device_start(state: str = ""):
-    """Starts a real GitHub OAuth 2.0 authentication (Web redirect if configured, or Official GitHub Device Flow)."""
-    web_url = build_github_authorize_url(state=state)
-    if web_url:
+    """GitHub sign-in: web redirect if configured, otherwise GitHub's Device Flow."""
+    if build_github_authorize_url(state=state):
+        if not STATE_RE.match(state):
+            raise HTTPException(status_code=400, detail="Demande de connexion invalide.")
         return {"mode": "web_redirect", "authorize_url": f"/api/auth/github/login?state={state}"}
     try:
         device_info = await start_github_device_flow()
         return {"mode": "device_flow", **device_info}
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=security.redact(e))
 
 
-@app.post("/api/auth/github/device/poll")
-async def api_github_device_poll(req: GitHubDevicePollRequest):
-    """Polls GitHub OAuth 2.0 until user authorizes on github.com/login/device."""
+@app.post("/api/auth/github/device/poll", dependencies=[Depends(ip_rate_limit("gh-poll", 300, 600))])
+async def api_github_device_poll(req: GitHubDevicePollRequest, request: Request, response: Response):
+    """Polls GitHub until the user authorizes the device on github.com/login/device."""
     try:
-        return await poll_github_device_flow(req.device_code)
+        result = await poll_github_device_flow(req.device_code)
     except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise HTTPException(status_code=400, detail=security.redact(ve))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"[Vasco] GitHub device poll: {security.redact(e)}")
+        raise HTTPException(status_code=502, detail="GitHub injoignable. Réessayez.")
+    if result.get("status") == "completed":
+        return {"status": "completed", **_browser_session(result, response, request)}
+    return result
 
 
-@app.get("/api/auth/oauth/status")
+@app.get("/api/auth/oauth/status", dependencies=[Depends(ip_rate_limit("oauth-status", 400, 600))])
 def api_oauth_state_status(state: str):
-    """Polled by the React frontend to detect when the Google or GitHub OAuth popup finishes."""
-    found = COMPLETED_OAUTH_STATES.get(state) if state else None
-    return found or {"status": "pending"}
+    """Polled by the sign-in page while the OAuth popup is open. Says only whether it finished:
+    the session itself was set as a cookie by the popup."""
+    found = COMPLETED_OAUTH_STATES.get(state) if STATE_RE.match(state or "") else None
+    if not found:
+        return {"status": "pending"}
+    return {"status": found.get("status", "pending"), "error": found.get("error", "")}
 
 
-@app.post("/api/auth/me")
-def api_auth_me(req: AuthTokenRequest):
-    user = get_user_by_token(req.token)
+class AuthMeRequest(BaseModel):
+    token: str = ""  # only sent once by browsers that still kept a token from before the session cookie
+
+
+@app.post("/api/auth/me", dependencies=[Depends(ip_rate_limit("auth-me", 300, 600))])
+def api_auth_me(request: Request, response: Response, req: Optional[AuthMeRequest] = None,
+                token: str = Depends(session_token)):
+    legacy = (req.token if req else "").strip()
+    user = get_user_by_token(legacy or token)
     if not user:
         raise HTTPException(status_code=401, detail="Session expirée ou invalide.")
+    if legacy:  # move the old localStorage token into the HttpOnly cookie
+        set_session_cookie(response, request, legacy)
     return {"user": user}
 
 
 @app.post("/api/auth/logout")
-def api_auth_logout(req: AuthTokenRequest):
-    logout_token(req.token)
+def api_auth_logout(request: Request, response: Response, req: Optional[AuthMeRequest] = None,
+                    token: str = Depends(session_token)):
+    logout_token((req.token if req else "") or token)
+    clear_session_cookie(response, request)
     return {"status": "ok"}
 
 
@@ -530,27 +698,27 @@ def api_profile_avatar(req: AvatarRequest, request: Request, user: Dict[str, Any
 
 @app.post("/api/profile/password")
 def api_profile_password(req: PasswordChangeRequest, request: Request,
-                         user: Dict[str, Any] = Depends(require_user), token: str = Depends(bearer_token)):
+                         user: Dict[str, Any] = Depends(SENSITIVE_LIMIT), token: str = Depends(session_token)):
     closed = _profile_call(profiles.change_password, user["id"], req.current_password, req.new_password,
                            token, client_info(request)["ip"])
     return {"status": "ok", "sessions_closed": closed}
 
 
 @app.get("/api/profile/sessions")
-def api_profile_sessions(user: Dict[str, Any] = Depends(require_user), token: str = Depends(bearer_token)):
+def api_profile_sessions(user: Dict[str, Any] = Depends(require_user), token: str = Depends(session_token)):
     return {"sessions": _profile_call(profiles.list_sessions, user["id"], token)}
 
 
 @app.delete("/api/profile/sessions/{session_id}")
 def api_profile_revoke_session(session_id: str, user: Dict[str, Any] = Depends(require_user),
-                               token: str = Depends(bearer_token)):
+                               token: str = Depends(session_token)):
     if not _profile_call(profiles.revoke_session, user["id"], session_id, token):
         raise HTTPException(status_code=404, detail="Session introuvable.")
     return {"status": "ok"}
 
 
 @app.delete("/api/profile/sessions")
-def api_profile_revoke_others(user: Dict[str, Any] = Depends(require_user), token: str = Depends(bearer_token)):
+def api_profile_revoke_others(user: Dict[str, Any] = Depends(require_user), token: str = Depends(session_token)):
     return {"status": "ok", "closed": _profile_call(profiles.revoke_other_sessions, user["id"], token)}
 
 
@@ -560,8 +728,10 @@ def api_profile_activity(user: Dict[str, Any] = Depends(require_user)):
 
 
 @app.post("/api/profile/delete")
-def api_profile_delete(req: DeleteAccountRequest, user: Dict[str, Any] = Depends(require_user)):
+def api_profile_delete(req: DeleteAccountRequest, request: Request, response: Response,
+                       user: Dict[str, Any] = Depends(SENSITIVE_LIMIT)):
     _profile_call(profiles.delete_account, user["id"], req.password, req.confirm)
+    clear_session_cookie(response, request)
     return {"status": "deleted"}
 
 
@@ -614,15 +784,40 @@ async def update_keys(payload: ApiKeysUpdateRequest, user: Dict[str, Any] = Depe
     }
 
 
+MAX_UPLOAD_FILES = 10
+MAX_UPLOAD_FILE_BYTES = 15 * 1024 * 1024
+
+
+async def read_limited(upload: UploadFile, limit: int) -> Optional[bytes]:
+    """Reads an uploaded file, stopping as soon as it goes over `limit` (None then)."""
+    chunks, size = [], 0
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        size += len(chunk)
+        if size > limit:
+            return None
+        chunks.append(chunk)
+
+
 @app.post("/api/upload")
-async def upload_files(files: List[UploadFile] = File(...), user: Dict[str, Any] = Depends(require_user)):
+async def upload_files(files: List[UploadFile] = File(...), user: Dict[str, Any] = Depends(UPLOAD_LIMIT)):
     """
     Processes one or more uploaded files (Photos/Images, PDF, DOCX, CSV, Code, Text)
     and returns extracted content + thumbnails for the prompt bar.
     """
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(status_code=400, detail=f"{MAX_UPLOAD_FILES} fichiers maximum à la fois.")
     processed_results = []
     for file in files:
-        raw_bytes = await file.read()
+        raw_bytes = await read_limited(file, MAX_UPLOAD_FILE_BYTES)
+        if raw_bytes is None:
+            processed_results.append({
+                "filename": (file.filename or "fichier")[:200], "category": "error",
+                "error": f"Fichier trop volumineux ({MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} Mo maximum).",
+            })
+            continue
         result = await process_uploaded_file(
             filename=file.filename or "fichier",
             content=raw_bytes,
@@ -635,22 +830,28 @@ async def upload_files(files: List[UploadFile] = File(...), user: Dict[str, Any]
     return {"files": processed_results}
 
 
+MAX_TTS_CHARS = 6000
+
+
 @app.post("/api/tts")
-async def tts_endpoint(req: TTSRequest, user: Dict[str, Any] = Depends(require_user)):
+async def tts_endpoint(req: TTSRequest, user: Dict[str, Any] = Depends(TTS_LIMIT)):
     """
     Generates high-definition Neural Voice MP3, automatically detecting language
     (Moroccan Darija/Arabic ar-MA-JamalNeural, French fr-FR-HenriNeural, English en-US-GuyNeural).
     """
+    if len(req.text) > MAX_TTS_CHARS:
+        raise HTTPException(status_code=400, detail=f"Texte trop long pour la synthèse vocale ({MAX_TTS_CHARS} caractères max).")
     try:
         audio_bytes, _ = await synthesize_speech_mp3(text=req.text, gender=req.voice)
-        if not audio_bytes:
-            raise HTTPException(status_code=400, detail="Texte vide pour la synthèse vocale.")
-        return Response(content=audio_bytes, media_type="audio/mpeg")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"[Vasco] TTS: {security.redact(e)}")
+        raise HTTPException(status_code=502, detail="Synthèse vocale indisponible pour le moment.")
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Texte vide pour la synthèse vocale.")
+    return Response(content=audio_bytes, media_type="audio/mpeg")
 
 
-@app.get("/api/image")
+@app.get("/api/image", dependencies=[Depends(ip_rate_limit("image", 400, 600))])
 async def image_proxy(p: str, w: int = 1024, h: int = 1024, s: int = 0, sig: str = ""):
     """AI image for generate_image / create_video. URLs are signed by the server (see backend/images.py)."""
     if not verify_image(p, w, h, s, sig):
@@ -658,9 +859,10 @@ async def image_proxy(p: str, w: int = 1024, h: int = 1024, s: int = 0, sig: str
     try:
         data, ctype = await fetch_image(p, max(256, min(w, 1536)), max(256, min(h, 1536)), s)
     except ImageError as e:
-        raise HTTPException(status_code=e.status, detail=str(e))
+        raise HTTPException(status_code=e.status, detail=security.redact(e))
     except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"Service d'images injoignable : {e}")
+        print(f"[Vasco] image proxy: {security.redact(e)}")
+        raise HTTPException(status_code=502, detail="Service d'images injoignable.")
     # Same signed parameters always give the same image: let browsers and the CDN keep it.
     return Response(content=data, media_type=ctype,
                     headers={"Cache-Control": "public, max-age=31536000, s-maxage=31536000, immutable"})
@@ -677,13 +879,24 @@ async def voice_config():
 
 
 @app.websocket("/api/voice/live")
-async def voice_live(websocket: WebSocket, token: str = ""):
-    """Real-time speech-to-speech conversation (Gemini Live), relayed so the API key stays server-side."""
-    user = get_user_by_token(token)
+async def voice_live(websocket: WebSocket):
+    """Real-time speech-to-speech conversation (Gemini Live), relayed so the API key stays server-side.
+    Signed in by the session cookie (never a token in the URL); other sites can't open it."""
+    origin = websocket.headers.get("origin", "")
+    if origin and not _same_site_origin({k.lower(): v for k, v in websocket.headers.items()}, origin):
+        await websocket.close(code=4403)
+        return
+    user = await run_in_threadpool(get_user_by_token, websocket.cookies.get(SESSION_COOKIE, ""))
     await websocket.accept()
     if not user:
         await websocket.send_text(json.dumps({"type": "error", "message": "Session expirée : reconnectez-vous."}))
         await websocket.close(code=4401)
+        return
+    try:
+        await run_in_threadpool(security.hit, "voice", user["id"], 150, 600)
+    except RateLimited as e:
+        await websocket.send_text(json.dumps({"type": "error", "message": str(e)}))
+        await websocket.close(code=4429)
         return
     await handle_live(websocket, user)
 
@@ -703,37 +916,37 @@ class LiveToolRequest(BaseModel):
 
 
 @app.post("/api/voice/live-token")
-async def voice_live_token(req: LiveTokenRequest, user: Dict[str, Any] = Depends(require_user)):
+async def voice_live_token(req: LiveTokenRequest, user: Dict[str, Any] = Depends(VOICE_LIMIT)):
     """Single-use token so the browser streams voice straight from Gemini Live (setup locked here)."""
     history = [{"role": str(m.get("role", "")), "content": str(m.get("content", ""))[:2000]} for m in req.history[-10:]]
     try:
         return await create_live_token(voice=req.voice, custom=req.system_prompt[:4000], history=history,
                                        web=req.web_search, resume=req.resume[:2000] or None)
     except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        raise HTTPException(status_code=503, detail=security.redact(e))
 
 
 @app.post("/api/voice/tool")
-async def voice_tool(req: LiveToolRequest, user: Dict[str, Any] = Depends(require_user)):
+async def voice_tool(req: LiveToolRequest, user: Dict[str, Any] = Depends(VOICE_LIMIT)):
     """Runs a tool Gemini Live asked for during a direct voice session (web search, calculator...)."""
     return {"result": await run_live_tool(req.name, req.args, req.web_search)}
 
 
 @app.post("/api/voice/transcribe")
-async def voice_transcribe(audio: UploadFile = File(...), user: Dict[str, Any] = Depends(require_user)):
-    data = await audio.read()
+async def voice_transcribe(audio: UploadFile = File(...), user: Dict[str, Any] = Depends(VOICE_LIMIT)):
+    data = await read_limited(audio, MAX_VOICE_AUDIO_BYTES)
+    if data is None:
+        raise HTTPException(status_code=413, detail="Enregistrement trop long.")
     if not data:
         raise HTTPException(status_code=400, detail="Enregistrement vide.")
-    if len(data) > MAX_VOICE_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Enregistrement trop long.")
     try:
         return await transcribe_audio(data, audio.content_type or "audio/wav")
     except VoiceError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        raise HTTPException(status_code=503, detail=security.redact(e))
 
 
 @app.post("/api/voice/reply")
-async def voice_reply_endpoint(req: VoiceReplyRequest, user: Dict[str, Any] = Depends(require_user)):
+async def voice_reply_endpoint(req: VoiceReplyRequest, user: Dict[str, Any] = Depends(VOICE_LIMIT)):
     """Spoken-style agent answer + neural speech, in the user's language (Darija-aware)."""
     if not req.messages:
         raise HTTPException(status_code=400, detail="Aucun message fourni.")
@@ -742,7 +955,7 @@ async def voice_reply_endpoint(req: VoiceReplyRequest, user: Dict[str, Any] = De
     result = await voice_reply(provider=req.provider, model=req.model, messages=messages,
                                custom_system_prompt=req.system_prompt, web_search=req.web_search, darija=darija)
     if result["error"] and not result["reply"]:
-        raise HTTPException(status_code=502, detail=result["error"])
+        raise HTTPException(status_code=502, detail=security.redact(result["error"]))
     await run_in_threadpool(profiles.record_usage, user["id"], voice_turns=1)
     audio_data_url, lang = None, "ar-MA" if darija else "fr-FR"
     if req.speak and result["reply"]:
@@ -762,7 +975,7 @@ async def voice_reply_endpoint(req: VoiceReplyRequest, user: Dict[str, Any] = De
 
 
 @app.post("/api/chat")
-async def chat_endpoint(req: ChatRequest, user: Dict[str, Any] = Depends(require_user)):
+async def chat_endpoint(req: ChatRequest, user: Dict[str, Any] = Depends(AI_LIMIT)):
     """
     Main chat endpoint for Vasco.
     Supports multi-turn history, file/image attachments, live web/news/wiki search,
@@ -825,9 +1038,9 @@ async def chat_endpoint(req: ChatRequest, user: Dict[str, Any] = Depends(require
             "detected_lang": detected_lang,
         }
     except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise HTTPException(status_code=400, detail=security.redact(ve))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=security.redact(e))
 
 
 @app.get("/api/agent/tools")
@@ -837,7 +1050,7 @@ async def agent_tools():
 
 
 @app.post("/api/agent/stream")
-async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(require_user)):
+async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(AI_LIMIT)):
     """
     Runs the autonomous agent and streams every step as Server-Sent Events:
     reasoning, tool calls and results, answer tokens, then a final `done` event.
@@ -861,6 +1074,8 @@ async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(require
                 images += 1
             if event.get("type") == "done":
                 tool_calls = int(event.get("tool_calls") or 0)
+            if event.get("type") in ("error", "notice", "status") and event.get("message"):
+                event = {**event, "message": security.redact(event["message"])}  # provider errors may quote keys
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         await run_in_threadpool(
             profiles.record_usage, user["id"], messages=1, tool_calls=tool_calls, images=images

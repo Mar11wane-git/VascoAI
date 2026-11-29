@@ -29,6 +29,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from backend.agent.llm import _gemini_schema
 from backend.agent.tools import TOOLS, execute_tool
 from backend.ai_providers import ENV_PATH
+from backend import security
 
 LIVE_URL = ("wss://generativelanguage.googleapis.com/ws/"
             "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
@@ -117,10 +118,10 @@ async def _connect(voice: str, system: str, web: bool, handle: Optional[str] = N
             first = json.loads(await asyncio.wait_for(ws.recv(), 12))
             if "setupComplete" in first:
                 return ws, model
-            last = str(first)[:200]
+            last = security.redact(first)[:200]
             await ws.close()
         except Exception as e:  # quota (1011), timeout, unknown model...
-            last = str(e)[:200]
+            last = security.redact(e)[:200]  # the URL carries the key
     raise RuntimeError(f"Gemini Live indisponible : {last}")
 
 
