@@ -74,6 +74,26 @@ react-app/src/
   lib/markdown.js               rendu Markdown assaini (DOMPurify)
 ```
 
+## ⚙️ Fiabilité de l'agent
+
+- **Temps limite global** (`AGENT_TIMEOUT_S`, 240 s ; 60 s en vocal) : passé ce délai la réponse s'arrête avec ce
+  qui a été écrit ; quand il reste moins de 25 s, l'agent répond au lieu de lancer de nouveaux outils.
+- **Annulation** : le bouton Stop appelle `POST /api/agent/runs/{id}/cancel` ; le serveur (quelle que soit
+  l'instance) arrête le modèle et les outils en moins de ~2 s. Une page fermée annule aussi la réponse.
+- **Outils** : 16 appels par réponse, 8 par étape, exécutés en parallèle (4 à la fois, 2 pour les outils lourds),
+  appels identiques fusionnés, délai propre à chaque outil ; quotas quotidiens par utilisateur
+  (`AGENT_TOOL_CALLS_PER_DAY`, `AGENT_MEDIA_PER_DAY`).
+- **Erreurs des fournisseurs** ramenées à un même vocabulaire (`auth`, `quota`, `rate_limit`, `overloaded`,
+  `server`, `timeout`, `network`, `context_length`, `content_filter`, `not_found`, `bad_request`) et un même
+  message en français ; les erreurs passagères sont relancées (2 fois, attente exponentielle ou `Retry-After`)
+  tant qu'aucun texte n'a été envoyé.
+- **Suivi** : chaque réponse est enregistrée (`agent_runs` : statut, durée, outils, tokens, coût estimé, code
+  d'erreur). L'utilisateur voit sa consommation sur 30 jours dans son profil (`/api/profile/usage`), les
+  administrateurs les statistiques du service (`/api/admin/stats` : taux d'erreur, latence p50/p95, outils,
+  dépenses par modèle). Prix intégrés : modèles Claude ; autres modèles via `MODEL_PRICES`.
+- **Logs** : une ligne JSON par requête API (avec `X-Request-ID`) et par réponse de l'agent, sans secrets ni
+  paramètres d'URL. `/api/health` pour les moniteurs de disponibilité.
+
 ## 🔒 Sécurité
 
 - **Session** : cookie `HttpOnly` + `SameSite=Lax` (+ `Secure` en HTTPS), jamais lisible par le JavaScript de

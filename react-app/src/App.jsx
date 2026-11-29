@@ -163,6 +163,7 @@ export default function App() {
   const cameraStreamRef = useRef(null);
   const activeAudioRef = useRef(null);
   const abortRef = useRef(null);
+  const runIdRef = useRef(null); // id of the agent run being streamed (for the Stop button)
   const lastAttachmentsRef = useRef({}); // convId -> attachments of the last user turn (for regenerate)
   const [agentTools, setAgentTools] = useState([]);
   const [customModel, setCustomModel] = useState('');
@@ -596,6 +597,7 @@ export default function App() {
         {
           signal: controller.signal,
           onEvent: (ev) => {
+            if (ev.type === 'start') runIdRef.current = ev.run_id;
             if (ev.type === 'done') finalText = ev.content;
             pending.push(ev);
             if (!timer) timer = setTimeout(flush, 40);
@@ -619,11 +621,20 @@ export default function App() {
       }
     } finally {
       abortRef.current = null;
+      runIdRef.current = null;
       setIsGenerating(false);
     }
   };
 
-  const handleStop = () => abortRef.current?.abort();
+  const handleStop = () => {
+    // Tell the server to stop the run (its model calls and tools), not just stop reading the stream:
+    // on serverless hosts a closed connection isn't always noticed.
+    const runId = runIdRef.current;
+    if (runId) {
+      apiFetch(`/api/agent/runs/${runId}/cancel`, { method: 'POST', keepalive: true }).catch(() => {});
+    }
+    abortRef.current?.abort();
+  };
 
   const handleRegenerate = () => {
     if (isGenerating || !currentConversation) return;

@@ -28,11 +28,106 @@ from backend.ai_providers import build_attachment_text_context
 HISTORY_LIMIT = 24  # most recent messages forwarded to the model
 
 
+# ---------------------------------------------------------------------------
+# One error vocabulary for every provider (OpenAI-compatible, Claude, Gemini...).
+# `kind` drives the retry policy and the message shown to the user; the provider's
+# raw text only goes to the server logs.
+# ---------------------------------------------------------------------------
+RETRYABLE_KINDS = {"rate_limit", "overloaded", "server", "timeout", "network"}
+_RETRY_IN_RE = re.compile(r"retry(?:\s+again)?\s+(?:after|in)\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?", re.I)
+
+
+def parse_retry_after(value: Any) -> Optional[float]:
+    """Seconds to wait, from a Retry-After header value or a message such as 'Please retry in 17.3s'."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    m = _RETRY_IN_RE.search(text) or re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', text)
+    if not m:
+        return None
+    seconds = float(m.group(1))
+    return seconds / 1000 if (m.lastindex or 0) >= 2 and (m.group(2) or "").lower() == "ms" else seconds
+
+
+def classify_error(status: int, message: str) -> str:
+    m = (message or "").lower()
+    if any(k in m for k in ("context length", "context window", "too many tokens", "prompt is too long",
+                            "maximum context", "input is too long", "request too large")) or status == 413:
+        return "context_length"
+    if any(k in m for k in ("content_filter", "content policy", "safety", "blocked by", "responsible ai")):
+        return "content_filter"
+    if status in (401, 403) or "api key" in m and any(k in m for k in ("invalid", "incorrect", "expired")):
+        return "auth"
+    if status == 402 or any(k in m for k in ("insufficient_quota", "exceeded your current quota", "billing",
+                                             "credit balance", "out of pollen", "quota exceeded", "limit: 0")):
+        # "retry in 17s" means a per-minute quota (wait), otherwise the key has nothing left (don't retry).
+        return "rate_limit" if _RETRY_IN_RE.search(m) else "quota"
+    if status == 429 or "rate limit" in m or "too many requests" in m:
+        return "rate_limit"
+    if status in (503, 529) or "overloaded" in m or "unavailable" in m:
+        return "overloaded"
+    if status in (408, 504) or "timed out" in m or "timeout" in m:
+        return "timeout"
+    if status >= 500:
+        return "server"
+    if status == 404 or "not found" in m or "does not exist" in m:
+        return "not_found"
+    if 400 <= status < 500:
+        return "bad_request"
+    return "unknown"
+
+
 class ProviderError(RuntimeError):
-    def __init__(self, message: str, status: int = 0, tools_unsupported: bool = False):
+    def __init__(self, message: str, status: int = 0, tools_unsupported: bool = False, *,
+                 kind: str = "", retry_after: Optional[float] = None, provider: str = "", model: str = ""):
         super().__init__(message)
         self.status = status
         self.tools_unsupported = tools_unsupported
+        self.kind = kind or classify_error(status, message)
+        self.retry_after = retry_after if retry_after is not None else parse_retry_after(message)
+        self.provider = provider
+        self.model = model
+
+    @property
+    def retryable(self) -> bool:
+        return self.kind in RETRYABLE_KINDS
+
+    def user_message(self, label: str = "", model: str = "") -> str:
+        """Same wording whatever the provider; the raw provider text stays in the logs."""
+        label = label or self.provider or "Le fournisseur IA"
+        model = model or self.model
+        wait = f" Réessayez dans {int(self.retry_after + 0.999)} s." if self.retry_after else " Réessayez dans un instant."
+        return {
+            "config": str(self),
+            "auth": f"{label} : clé API invalide, expirée ou sans accès à ce modèle. Vérifiez-la dans « Clés API ».",
+            "quota": f"{label} : quota ou crédit épuisé pour cette clé. Choisissez un autre modèle "
+                     "(Vasco Cloud est gratuit) ou rechargez le compte du fournisseur.",
+            "rate_limit": f"{label} : trop de requêtes en ce moment.{wait}",
+            "overloaded": f"{label} est surchargé en ce moment.{wait} Un autre modèle peut répondre tout de suite.",
+            "server": f"{label} a rencontré une erreur de son côté.{wait}",
+            "timeout": f"{label} n'a pas répondu à temps. Réessayez, ou choisissez un modèle plus rapide.",
+            "network": f"Impossible de joindre {label}. Vérifiez la connexion du serveur.",
+            "context_length": "La conversation est trop longue pour ce modèle : ouvrez une nouvelle discussion "
+                              "ou retirez des fichiers joints.",
+            "content_filter": f"{label} a refusé cette demande (filtre de contenu du fournisseur).",
+            "not_found": f"Modèle introuvable chez {label}{f' ({model})' if model else ''}. Choisissez-en un autre.",
+            "bad_request": f"{label} a refusé la requête : {_short(str(self))}",
+        }.get(self.kind, f"Erreur {label} : {_short(str(self))}")
+
+
+def _short(text: str, n: int = 220) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[:n] + "…"
+
+
+def provider_error_from_transport(e: Exception, label: str) -> "ProviderError":
+    """httpx network failures in the same vocabulary as API errors."""
+    kind = "timeout" if isinstance(e, httpx.TimeoutException) else "network"
+    return ProviderError(f"{label} : {type(e).__name__}", 0, kind=kind, provider=label)
 
 
 @dataclass
@@ -122,6 +217,7 @@ class BaseAdapter:
     provider_label = ""
     max_tool_rounds = 7          # tool-calling rounds before the final answer is forced
     can_drop_tools = False       # whether a final turn may omit the tool definitions
+    sdk_retries = False          # True when the provider's SDK already retries 429/5xx itself
 
     def __init__(self, model: str) -> None:
         self.model = model
@@ -257,8 +353,11 @@ class OpenAICompatAdapter(BaseAdapter):
                         msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
                     except Exception:
                         msg = body[:500]
-                    raise ProviderError(f"{self.provider_label} ({resp.status_code}) : {msg}", resp.status_code,
-                                        tools_unsupported=bool(tools) and _looks_like_tools_unsupported(msg))
+                    status = resp.status_code if resp.status_code != 200 else 502  # 200 + JSON error body
+                    raise ProviderError(f"{self.provider_label} ({status}) : {msg}", status,
+                                        tools_unsupported=bool(tools) and _looks_like_tools_unsupported(msg),
+                                        retry_after=parse_retry_after(resp.headers.get("retry-after")),
+                                        provider=self.provider_label, model=self.model)
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -452,6 +551,7 @@ def _anthropic_client(api_key: str):
 
 class AnthropicAdapter(BaseAdapter):
     provider_label = "Anthropic Claude"
+    sdk_retries = True  # the SDK retries 408/409/429/5xx and connection errors (max_retries=2)
 
     def __init__(self, *, api_key: str, model: str, system: str, history: List[Dict[str, Any]],
                  attachments: List[Dict[str, Any]], deep_think: bool) -> None:
@@ -518,15 +618,28 @@ class AnthropicAdapter(BaseAdapter):
                     raise ProviderError("Claude a produit des arguments d'outil illisibles.")
                 result = TurnResult()
             except anthropic.NotFoundError as e:
-                raise ProviderError(f"Modèle Claude introuvable ({self.model}) : {e.message}", 404)
-            except anthropic.AuthenticationError:
-                raise ProviderError("Clé API Anthropic invalide.", 401)
-            except anthropic.RateLimitError:
-                raise ProviderError("Limite de débit Anthropic atteinte, réessayez dans un instant.", 429)
-            except anthropic.APIStatusError as e:
-                raise ProviderError(f"Erreur API Claude ({e.status_code}) : {e.message}", e.status_code)
+                raise ProviderError(f"Modèle Claude introuvable ({self.model}) : {e.message}", 404,
+                                    provider=self.provider_label, model=self.model)
+            except anthropic.AuthenticationError as e:
+                raise ProviderError(f"Clé API Anthropic invalide : {e.message}", 401,
+                                    provider=self.provider_label, model=self.model)
+            except anthropic.PermissionDeniedError as e:
+                raise ProviderError(f"Accès refusé par Anthropic : {e.message}", 403,
+                                    provider=self.provider_label, model=self.model)
+            except anthropic.RateLimitError as e:
+                raise ProviderError(f"Limite de débit Anthropic : {e.message}", 429,
+                                    retry_after=parse_retry_after(e.response.headers.get("retry-after")),
+                                    provider=self.provider_label, model=self.model)
+            except anthropic.APIStatusError as e:  # 400 (incl. prompt too long), 5xx, 529 overloaded
+                raise ProviderError(f"Erreur API Claude ({e.status_code}) : {e.message}", e.status_code,
+                                    retry_after=parse_retry_after(e.response.headers.get("retry-after")),
+                                    provider=self.provider_label, model=self.model)
+            except anthropic.APITimeoutError:
+                raise ProviderError("L'API Anthropic n'a pas répondu à temps.", 0, kind="timeout",
+                                    provider=self.provider_label, model=self.model)
             except anthropic.APIConnectionError:
-                raise ProviderError("Connexion à l'API Anthropic impossible.")
+                raise ProviderError("Connexion à l'API Anthropic impossible.", 0, kind="network",
+                                    provider=self.provider_label, model=self.model)
 
         result.stop_reason = final.stop_reason or ""
         result.raw = final.content
@@ -709,7 +822,8 @@ class GeminiAdapter(BaseAdapter):
             try:
                 resp = await asyncio.wait_for(client.send(request, stream=True), self.FIRST_BYTE_TIMEOUT)
             except (asyncio.TimeoutError, httpx.TimeoutException):
-                raise ProviderError(f"Google Gemini ({model}) n'a pas répondu à temps.", 504)
+                raise ProviderError(f"Google Gemini ({model}) n'a pas répondu à temps.", 504, kind="timeout",
+                                    provider=self.provider_label, model=model)
             try:
                 if resp.status_code != 200:
                     body = (await resp.aread()).decode("utf-8", errors="replace")
@@ -719,7 +833,10 @@ class GeminiAdapter(BaseAdapter):
                         msg = body[:500]
                     if resp.status_code == 400:
                         self._log_rejected(model, resp.status_code, msg, tools)
-                    raise ProviderError(f"Erreur API Gemini ({resp.status_code}) : {msg}", resp.status_code)
+                    raise ProviderError(f"Erreur API Gemini ({resp.status_code}) : {msg}", resp.status_code,
+                                        retry_after=parse_retry_after(resp.headers.get("retry-after"))
+                                        or parse_retry_after(body),
+                                        provider=self.provider_label, model=model)
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -729,8 +846,9 @@ class GeminiAdapter(BaseAdapter):
                         continue
                     if chunk.get("usageMetadata"):
                         u = chunk["usageMetadata"]
+                        # Thinking tokens are billed as output but counted apart.
                         result.usage = {"input_tokens": u.get("promptTokenCount", 0),
-                                        "output_tokens": u.get("candidatesTokenCount", 0)}
+                                        "output_tokens": u.get("candidatesTokenCount", 0) + u.get("thoughtsTokenCount", 0)}
                     for cand in chunk.get("candidates") or []:
                         for part in (cand.get("content") or {}).get("parts") or []:
                             raw_parts.append(part)
@@ -781,7 +899,7 @@ def build_adapter(*, provider: str, model: str, system: str, history: List[Dict[
     if provider == "openai":
         key = os.getenv("OPENAI_API_KEY", "").strip()
         if not key:
-            raise ProviderError("Clé API OpenAI manquante. Ajoutez-la dans « Clés API ».", 400)
+            raise ProviderError("Clé API OpenAI manquante. Ajoutez-la dans « Clés API ».", 400, kind="config")
         body: Dict[str, Any] = {"stream_options": {"include_usage": True}}
         if deep_think and model.startswith(("gpt-5", "o")):
             body["reasoning_effort"] = "high"
@@ -792,7 +910,7 @@ def build_adapter(*, provider: str, model: str, system: str, history: List[Dict[
     if provider == "deepseek":
         key = os.getenv("DEEPSEEK_API_KEY", "").strip()
         if not key:
-            raise ProviderError("Clé API DeepSeek manquante. Ajoutez-la dans « Clés API ».", 400)
+            raise ProviderError("Clé API DeepSeek manquante. Ajoutez-la dans « Clés API ».", 400, kind="config")
         return OpenAICompatAdapter(
             endpoint="https://api.deepseek.com/chat/completions", api_key=key,
             model="deepseek-reasoner" if deep_think else model, provider_label="DeepSeek", vision=False,
@@ -801,7 +919,7 @@ def build_adapter(*, provider: str, model: str, system: str, history: List[Dict[
     if provider == "openrouter":
         key = os.getenv("OPENROUTER_API_KEY", "").strip()
         if not key:
-            raise ProviderError("Clé API OpenRouter manquante. Ajoutez-la dans « Clés API ».", 400)
+            raise ProviderError("Clé API OpenRouter manquante. Ajoutez-la dans « Clés API ».", 400, kind="config")
         vision = any(v in model for v in ("gemini", "gpt-4o", "gpt-5", "claude", "vision", "vl"))
         return OpenAICompatAdapter(
             endpoint="https://openrouter.ai/api/v1/chat/completions", api_key=key, model=model,
@@ -834,11 +952,11 @@ def build_adapter(*, provider: str, model: str, system: str, history: List[Dict[
     if provider == "anthropic":
         key = os.getenv("ANTHROPIC_API_KEY", "").strip()
         if not key:
-            raise ProviderError("Clé API Anthropic manquante. Ajoutez-la dans « Clés API ».", 400)
+            raise ProviderError("Clé API Anthropic manquante. Ajoutez-la dans « Clés API ».", 400, kind="config")
         return AnthropicAdapter(api_key=key, model=model, deep_think=deep_think, **common)
     if provider == "gemini":
         key = os.getenv("GEMINI_API_KEY", "").strip()
         if not key:
-            raise ProviderError("Clé API Gemini manquante. Ajoutez-la dans « Clés API ».", 400)
+            raise ProviderError("Clé API Gemini manquante. Ajoutez-la dans « Clés API ».", 400, kind="config")
         return GeminiAdapter(api_key=key, model=model, deep_think=deep_think, **common)
-    raise ProviderError(f"Fournisseur IA inconnu : {provider}", 400)
+    raise ProviderError(f"Fournisseur IA inconnu : {provider}", 400, kind="config")

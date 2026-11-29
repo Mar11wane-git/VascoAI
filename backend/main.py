@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import urllib.parse
+import uuid
 from html import escape as html_escape
 from http.cookies import SimpleCookie
 
@@ -49,6 +50,10 @@ from backend.auth import (
 )
 from backend import security
 from backend.security import RateLimited
+from backend.agent import runs as agent_runs
+from backend.observability import RequestLogMiddleware, setup_logging
+
+setup_logging()
 from backend.ai_providers import (
     PROVIDERS_CATALOG,
     get_api_keys_status,
@@ -170,6 +175,7 @@ class SecurityMiddleware:
 
 
 app.add_middleware(SecurityMiddleware)
+app.add_middleware(RequestLogMiddleware)  # outermost: logs every /api request, even refused ones
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
 
@@ -953,7 +959,8 @@ async def voice_reply_endpoint(req: VoiceReplyRequest, user: Dict[str, Any] = De
     messages = [{"role": m.role, "content": m.content} for m in req.messages]
     darija = bool(detect_conversation_language(messages).get("is_darija"))
     result = await voice_reply(provider=req.provider, model=req.model, messages=messages,
-                               custom_system_prompt=req.system_prompt, web_search=req.web_search, darija=darija)
+                               custom_system_prompt=req.system_prompt, web_search=req.web_search, darija=darija,
+                               user_id=user["id"])
     if result["error"] and not result["reply"]:
         raise HTTPException(status_code=502, detail=security.redact(result["error"]))
     await run_in_threadpool(profiles.record_usage, user["id"], voice_turns=1)
@@ -1049,6 +1056,45 @@ async def agent_tools():
     return {"tools": tools_catalog(), "code_execution": code_execution_enabled()}
 
 
+RUN_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+
+
+@app.post("/api/agent/runs/{run_id}/cancel")
+def agent_run_cancel(run_id: str, user: Dict[str, Any] = Depends(require_user)):
+    """Stop button: the run (possibly on another server instance) stops within ~2 s, tools included."""
+    if not RUN_ID_RE.match(run_id) or not agent_runs.request_cancel(run_id, user["id"]):
+        raise HTTPException(status_code=404, detail="Aucune réponse en cours avec cet identifiant.")
+    return {"status": "cancelling"}
+
+
+@app.get("/api/profile/usage")
+def api_profile_usage(days: int = 30, user: Dict[str, Any] = Depends(require_user)):
+    """The user's agent usage: runs, tool calls, tokens and estimated cost per model."""
+    return agent_runs.user_usage(user["id"], max(1, min(days, 365)))
+
+
+@app.get("/api/admin/stats")
+def api_admin_stats(hours: int = 24, user: Dict[str, Any] = Depends(require_user)):
+    """Monitoring for administrators (ADMIN_EMAILS): runs, error rate and codes, latency, tools, spend."""
+    if not can_manage_server_keys(user):
+        raise HTTPException(status_code=403, detail="Réservé aux administrateurs.")
+    return agent_runs.admin_stats(max(1, min(hours, 24 * 31)))
+
+
+@app.get("/api/health")
+def api_health():
+    """For uptime monitors: 200 when the API and its database answer, 503 otherwise."""
+    try:
+        db.query_one("SELECT 1 AS ok")
+        db_ok = True
+    except db.DatabaseError:
+        db_ok = False
+    body = {"status": "ok" if db_ok else "degraded", "database": "ok" if db_ok else "unavailable",
+            "version": app.version}
+    return JSONResponse(status_code=200 if db_ok else 503, content=body,
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/agent/stream")
 async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(AI_LIMIT)):
     """
@@ -1057,6 +1103,8 @@ async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(AI_LIMI
     """
     if not req.messages:
         raise HTTPException(status_code=400, detail="Aucun message fourni.")
+
+    run_id = uuid.uuid4().hex[:16]
 
     async def event_source():
         tool_calls = images = 0
@@ -1069,6 +1117,8 @@ async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(AI_LIMI
             web_search=req.web_search,
             image_mode=req.image_gen,
             custom_system_prompt=req.system_prompt,
+            run_id=run_id,
+            user_id=user["id"],
         ):
             if event.get("type") == "tool_end" and event.get("ok") and event.get("image_url"):
                 images += 1

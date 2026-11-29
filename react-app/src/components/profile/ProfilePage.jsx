@@ -65,6 +65,7 @@ export default function ProfilePage({ user, onClose, onUserUpdate, onPrefsChange
   const [saving, setSaving] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [activity, setActivity] = useState(null);
+  const [usage, setUsage] = useState(null);
   const fileRef = useRef(null);
   const timezones = useMemo(listTimezones, []);
 
@@ -86,6 +87,10 @@ export default function ProfilePage({ user, onClose, onUserUpdate, onPrefsChange
       .then(jsonOrThrow)
       .then((d) => setActivity(d.activity))
       .catch(() => setActivity([]));
+    apiFetch('/api/profile/usage?days=30')
+      .then(jsonOrThrow)
+      .then(setUsage)
+      .catch(() => setUsage(null));
   };
 
   useEffect(load, []);
@@ -326,6 +331,24 @@ export default function ProfilePage({ user, onClose, onUserUpdate, onPrefsChange
                           action={<span className="pf-muted sm">Dernière activité {timeAgo(stats.last_active_at)}</span>}>
                       <ActivityChart daily={stats.daily} />
                     </Card>
+
+                    {usage && usage.runs > 0 && (
+                      <Card title="Utilisation de l'agent (30 jours)" icon={Sparkles} delay={0.08}>
+                        <dl className="pf-details">
+                          <div><dt>Réponses de l'agent</dt><dd>{usage.runs.toLocaleString('fr-FR')}</dd></div>
+                          <div><dt>Appels d'outils</dt><dd>{usage.tool_calls.toLocaleString('fr-FR')}</dd></div>
+                          <div><dt>Tokens (entrée / sortie)</dt>
+                            <dd>{usage.input_tokens.toLocaleString('fr-FR')} / {usage.output_tokens.toLocaleString('fr-FR')}</dd></div>
+                          <div><dt>Coût estimé</dt>
+                            <dd>{usage.cost_usd.toLocaleString('fr-FR', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 })}
+                              {!usage.cost_complete && <span className="pf-muted sm"> (prix inconnu pour certains modèles)</span>}</dd></div>
+                          {usage.by_model.slice(0, 4).map((m) => (
+                            <div key={`${m.provider}/${m.model}`}><dt>{m.model || m.provider}</dt>
+                              <dd>{m.runs} réponse{m.runs > 1 ? 's' : ''}{m.cost_usd ? ` · ${m.cost_usd.toFixed(4)} $` : ''}</dd></div>
+                          ))}
+                        </dl>
+                      </Card>
+                    )}
 
                     <Card title="À propos" icon={UserRound} delay={0.1}
                           action={<button className="pf-btn ghost sm" onClick={() => setTab('info')}><PenLine size={14} /> Modifier</button>}>

@@ -103,29 +103,42 @@ def _key(name: str, ident: str, window_s: int) -> Tuple[str, int]:
     return f"{name}:{digest}:{start}", end
 
 
-def hit(name: str, ident: str, limit: int, window_s: int) -> int:
-    """Counts one request; raises RateLimited once `limit` is exceeded in the current window."""
+def _add(name: str, ident: str, window_s: int, amount: int) -> Tuple[int, int]:
+    """Adds `amount` to the counter of the current window; (new total, window end)."""
     key, end = _key(name, ident, window_s)
     if db.is_postgres():
         row = db.query_one(
-            "INSERT INTO rate_limits (k, hits, expires_at) VALUES (%s, 1, %s) "
-            "ON CONFLICT (k) DO UPDATE SET hits = rate_limits.hits + 1 RETURNING hits",
-            (key, end),
+            "INSERT INTO rate_limits (k, hits, expires_at) VALUES (%s, %s, %s) "
+            "ON CONFLICT (k) DO UPDATE SET hits = rate_limits.hits + EXCLUDED.hits RETURNING hits",
+            (key, amount, end),
         )
-        hits = int(row["hits"]) if row else 1
     else:
         db.execute(
-            "INSERT INTO rate_limits (k, hits, expires_at) VALUES (%s, 1, %s) "
-            "ON DUPLICATE KEY UPDATE hits = hits + 1",
-            (key, end),
+            "INSERT INTO rate_limits (k, hits, expires_at) VALUES (%s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE hits = hits + VALUES(hits)",
+            (key, amount, end),
         )
         row = db.query_one("SELECT hits FROM rate_limits WHERE k=%s", (key,))
-        hits = int(row["hits"]) if row else 1
     if random.random() < 0.02:  # occasional cleanup of finished windows
         db.execute("DELETE FROM rate_limits WHERE expires_at < %s", (int(time.time()) - 60,))
+    return (int(row["hits"]) if row else amount), end
+
+
+def hit(name: str, ident: str, limit: int, window_s: int) -> int:
+    """Counts one request; raises RateLimited once `limit` is exceeded in the current window."""
+    hits, end = _add(name, ident, window_s, 1)
     if hits > limit:
         raise RateLimited(end - int(time.time()))
     return hits
+
+
+def consume(name: str, ident: str, limit: int, window_s: int, amount: int = 1) -> bool:
+    """Takes `amount` from a budget (e.g. tool calls per day). False, and nothing taken, when it would go over."""
+    hits, _ = _add(name, ident, window_s, amount)
+    if hits > limit:
+        _add(name, ident, window_s, -amount)  # give it back: a refused call costs nothing
+        return False
+    return True
 
 
 def count(name: str, ident: str, window_s: int) -> int:

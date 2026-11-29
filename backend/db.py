@@ -399,6 +399,31 @@ SCHEMA = [
         INDEX idx_rate_limits_expiry (expires_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_runs (
+        id                VARCHAR(32)   NOT NULL PRIMARY KEY,
+        user_id           VARCHAR(32)   NOT NULL,
+        source            VARCHAR(16)   NOT NULL DEFAULT 'chat',
+        provider          VARCHAR(32)   NOT NULL DEFAULT '',
+        model             VARCHAR(120)  NOT NULL DEFAULT '',
+        status            VARCHAR(16)   NOT NULL DEFAULT 'running',
+        cancel_requested  TINYINT(1)    NOT NULL DEFAULT 0,
+        started_at        DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        finished_at       DATETIME      NULL,
+        duration_ms       INT           NOT NULL DEFAULT 0,
+        steps             INT           NOT NULL DEFAULT 0,
+        tool_calls        INT           NOT NULL DEFAULT 0,
+        tools_used        VARCHAR(500)  NOT NULL DEFAULT '',
+        input_tokens      INT           NOT NULL DEFAULT 0,
+        output_tokens     INT           NOT NULL DEFAULT 0,
+        cost_usd          DECIMAL(12,6) NULL,
+        error_code        VARCHAR(32)   NOT NULL DEFAULT '',
+        error             VARCHAR(500)  NOT NULL DEFAULT '',
+        INDEX idx_agent_runs_user (user_id, started_at),
+        INDEX idx_agent_runs_started (started_at),
+        CONSTRAINT fk_agent_runs_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
 ]
 
 
@@ -519,6 +544,30 @@ PG_SCHEMA = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rate_limits_expiry ON rate_limits (expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS agent_runs (
+        id                VARCHAR(32)   NOT NULL PRIMARY KEY,
+        user_id           VARCHAR(32)   NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        source            VARCHAR(16)   NOT NULL DEFAULT 'chat',
+        provider          VARCHAR(32)   NOT NULL DEFAULT '',
+        model             VARCHAR(120)  NOT NULL DEFAULT '',
+        status            VARCHAR(16)   NOT NULL DEFAULT 'running',
+        cancel_requested  SMALLINT     NOT NULL DEFAULT 0,
+        started_at        TIMESTAMP     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        finished_at       TIMESTAMP     NULL,
+        duration_ms       INTEGER       NOT NULL DEFAULT 0,
+        steps             INTEGER       NOT NULL DEFAULT 0,
+        tool_calls        INTEGER       NOT NULL DEFAULT 0,
+        tools_used        VARCHAR(500)  NOT NULL DEFAULT '',
+        input_tokens      INTEGER       NOT NULL DEFAULT 0,
+        output_tokens     INTEGER       NOT NULL DEFAULT 0,
+        cost_usd          NUMERIC(12,6) NULL,
+        error_code        VARCHAR(32)   NOT NULL DEFAULT '',
+        error             VARCHAR(500)  NOT NULL DEFAULT ''
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_agent_runs_user ON agent_runs (user_id, started_at)",
+    "CREATE INDEX IF NOT EXISTS idx_agent_runs_started ON agent_runs (started_at)",
 ]
 
 

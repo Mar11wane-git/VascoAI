@@ -125,13 +125,14 @@ def _strip_for_speech(text: str) -> str:
 
 
 async def voice_reply(*, provider: str, model: str, messages: List[Dict[str, Any]], custom_system_prompt: str,
-                      web_search: bool, darija: bool) -> Dict[str, Any]:
+                      web_search: bool, darija: bool, user_id: Optional[str] = None) -> Dict[str, Any]:
     rules = VOICE_RULES + (VOICE_RULES_DARIJA if darija else "")
     custom = f"{custom_system_prompt.strip()}\n{rules}" if custom_system_prompt.strip() else rules
     reply, sources, error = "", [], None
     async for ev in run_agent(provider=provider, model=model, messages=messages, attachments=[],
                               deep_think=False, web_search=web_search, image_mode=False,
-                              custom_system_prompt=custom, max_tool_rounds=2, fast=True):
+                              custom_system_prompt=custom, max_tool_rounds=2, fast=True,
+                              user_id=user_id, source="voice"):
         if ev.get("type") == "done":
             reply = ev.get("content") or ""
             sources = ev.get("sources") or []
@@ -146,5 +147,6 @@ async def voice_reply(*, provider: str, model: str, messages: List[Dict[str, Any
             backup = ("vasco_free", "openai")
         print(f"[Vasco] voice_reply: {provider} failed ({error[:120]}), falling back to {backup[0]}")
         return await voice_reply(provider=backup[0], model=backup[1], messages=messages,
-                                 custom_system_prompt=custom_system_prompt, web_search=web_search, darija=darija)
+                                 custom_system_prompt=custom_system_prompt, web_search=web_search, darija=darija,
+                                 user_id=user_id)
     return {"reply": _strip_for_speech(reply), "display": reply, "sources": sources, "error": error}
