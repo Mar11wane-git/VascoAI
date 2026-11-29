@@ -117,7 +117,7 @@ def google_configured(monkeypatch):
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-client.apps.googleusercontent.com")
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "test-secret-value")
     from backend import auth
-    monkeypatch.setattr(auth, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(auth, "reload_env", lambda: None)
 
 
 STATE = "st_" + "a1" * 20
@@ -254,7 +254,7 @@ def test_python_execution_cannot_be_enabled_on_a_public_server(monkeypatch):
 # ----------------------------- Secrets -----------------------------
 def test_public_key_status_shows_no_key_characters(client, monkeypatch):
     from backend import ai_providers
-    monkeypatch.setattr(ai_providers, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(ai_providers, "reload_env", lambda: None)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-testkey-ABCDEFGHIJKLMNOP")
     body = client.get("/api/models").text
     assert "sk-t" not in body and "MNOP" not in body

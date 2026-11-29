@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from dotenv import load_dotenv
+from backend.settings import reload_env
 
 from backend.agent.runner import run_agent
 from backend.ai_providers import ENV_PATH
@@ -52,7 +53,7 @@ VOICE_RULES_DARIJA = """
 
 
 def _gemini_key() -> str:
-    load_dotenv(ENV_PATH, override=True)
+    reload_env()
     return os.getenv("GEMINI_API_KEY", "").strip()
 
 

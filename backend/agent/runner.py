@@ -226,6 +226,9 @@ async def _guarded(agen: AsyncIterator[Dict[str, Any]], clock: _Clock) -> AsyncI
                 item = await clock.wait_for(agen.__anext__())
             except StopAsyncIteration:
                 return
+            # Also between events: a fast stream never waits long enough for wait_for to look at the flag.
+            # (CancelWatch reads the database at most every CANCEL_POLL_S seconds.)
+            await clock.check()
             yield item
     finally:
         with contextlib.suppress(BaseException):

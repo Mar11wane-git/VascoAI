@@ -133,6 +133,33 @@ L'ancien fichier `backend/users_db.json` est importé une seule fois puis renomm
 Les discussions sont synchronisées avec le compte (table `conversations`, `/api/conversations`) : elles suivent
 l'utilisateur sur tous ses appareils. Le navigateur garde aussi une copie locale, qui sert hors ligne.
 
+## 🗄️ Base de données : migrations, pool, sauvegardes
+
+- **Migrations versionnées** (`backend/migrations.py`, table `schema_migrations`) : appliquées au démarrage,
+  une seule fois chacune, sous verrou (plusieurs instances serverless peuvent démarrer ensemble ; sur
+  PostgreSQL dans une seule transaction, compatible avec le pooler de Neon). Ne jamais modifier une migration
+  déjà appliquée : en ajouter une nouvelle.
+  `python -m backend.migrations status` / `python -m backend.migrations up`
+- **Pool de connexions** (`DB_POOL_SIZE`, 10) : une connexion n'est vérifiée que si elle est restée inactive
+  plus de 30 s, recyclée après 30 min, et une requête qui tombe sur une connexion morte est rejouée une fois
+  sur une nouvelle. Requêtes limitées à 30 s. Statistiques dans `/api/admin/stats`.
+- **Entretien automatique** (au plus une fois par heure, via `/api/health`) : sessions expirées, états OAuth,
+  compteurs, réponses restées « en cours » après la mort d'une instance, rétention (réponses 180 jours,
+  journal d'activité 1 an).
+- **Sauvegardes** (`backend/backup.py`) : export logique portable MySQL ⇄ PostgreSQL, chiffré
+  (`BACKUP_ENCRYPTION_KEY`), restauration complète ou rien :
+  ```powershell
+  python -m backend.backup key                                   # nouvelle clé (à garder précieusement)
+  python -m backend.backup export --out vasco.vbak               # chiffré
+  python -m backend.backup export --out vasco.jsonl.gz --plain   # copie locale non chiffrée
+  python -m backend.backup restore --in vasco.vbak --replace
+  ```
+  Chaque nuit, `.github/workflows/backup.yml` sauvegarde la base de production (secrets `BACKUP_DATABASE_URL`
+  et `BACKUP_ENCRYPTION_KEY`) et garde 14 jours de fichiers chiffrés. Neon garde en plus son propre historique
+  (restauration à un instant donné).
+- **MySQL et PostgreSQL** : toute la suite de tests tourne sur les deux en CI
+  (`VASCO_TEST_DATABASE_URL=postgresql://…` pour lancer la version PostgreSQL en local).
+
 ## ✅ Tests et déploiement
 
 ```powershell

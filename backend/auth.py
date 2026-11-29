@@ -7,6 +7,7 @@ import urllib.parse
 from typing import Dict, Any, Optional
 import httpx
 from dotenv import load_dotenv
+from backend.settings import reload_env
 
 from backend import db, security
 from backend.security import MIN_PASSWORD_LENGTH, RateLimited, hash_token  # noqa: F401 (re-exported)
@@ -237,7 +238,7 @@ GITHUB_NOT_CONFIGURED = (
 
 def get_google_oauth_credentials() -> tuple[str, str]:
     """The app's own Google OAuth client. The built-in loopback client only works on localhost."""
-    load_dotenv(ENV_PATH, override=True)
+    reload_env()
     cid = os.getenv("GOOGLE_CLIENT_ID", "").strip()
     csec = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
     if cid and csec:
@@ -332,7 +333,7 @@ async def exchange_google_code_for_session(code: str, state: str = "") -> Dict[s
 # =====================================================================
 
 def get_github_web_credentials() -> tuple[str, str]:
-    load_dotenv(ENV_PATH, override=True)
+    reload_env()
     cid = os.getenv("GITHUB_CLIENT_ID", "").strip()
     csec = os.getenv("GITHUB_CLIENT_SECRET", "").strip()
     return cid, csec
@@ -422,7 +423,7 @@ async def exchange_github_code_for_session(code: str, state: str = "") -> Dict[s
 
 async def start_github_device_flow() -> Dict[str, Any]:
     """Starts an official GitHub OAuth 2.0 Device Flow against https://github.com/login/device."""
-    load_dotenv(ENV_PATH, override=True)
+    reload_env()
     cid = os.getenv("GITHUB_CLIENT_ID", "").strip()
     if not cid:
         raise ValueError(GITHUB_NOT_CONFIGURED)
@@ -449,7 +450,7 @@ async def start_github_device_flow() -> Dict[str, Any]:
 
 async def poll_github_device_flow(device_code: str) -> Dict[str, Any]:
     """Polls GitHub OAuth token endpoint until the user authorizes the device on github.com."""
-    load_dotenv(ENV_PATH, override=True)
+    reload_env()
     cid = os.getenv("GITHUB_CLIENT_ID", "").strip()
     if not cid:
         raise ValueError(GITHUB_NOT_CONFIGURED)

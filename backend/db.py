@@ -119,7 +119,7 @@ def _config() -> Dict[str, Any]:
         "host": os.getenv("MYSQL_HOST", "127.0.0.1").strip(),
         "port": int(os.getenv("MYSQL_PORT", "3306").strip() or 3306),
         "user": os.getenv("MYSQL_USER", "root").strip(),
-        "password": os.getenv("MYSQL_PASSWORD", "1234"),
+        "password": os.getenv("MYSQL_PASSWORD", ""),  # from .env / the host, never a default in the code
         "database": os.getenv("MYSQL_DATABASE", "Vasco").strip(),
         "ssl_mode": ssl_mode,
     }
@@ -139,12 +139,23 @@ def _ssl_context(mode: str) -> Optional[ssl.SSLContext]:
     return ctx
 
 
+STATEMENT_TIMEOUT_S = 30  # no query may hang a request forever
+
+
 def _connect(with_db: bool = True) -> Any:
     if is_postgres():
         if psycopg is None:
             raise DatabaseError("DATABASE_URL PostgreSQL configurée mais le paquet psycopg n'est pas installé.")
+        conninfo = _pg_conninfo()
+        pooled = "-pooler" in (urllib.parse.urlparse(conninfo).hostname or "")
         try:
-            return psycopg.connect(_pg_conninfo(), row_factory=dict_row, autocommit=True, connect_timeout=8)
+            # Behind PgBouncer (Neon "-pooler" hosts, transaction mode) server connections change between
+            # transactions: no server-side prepared statements, no session settings.
+            conn = psycopg.connect(conninfo, row_factory=dict_row, autocommit=True, connect_timeout=8,
+                                   prepare_threshold=None if pooled else 5)
+            if not pooled:
+                conn.execute(f"SET statement_timeout = {STATEMENT_TIMEOUT_S * 1000}")
+            return conn
         except psycopg.Error as e:
             raise DatabaseError(f"Connexion PostgreSQL impossible ({describe()}) : {e}") from e
     cfg = _config()
@@ -158,6 +169,8 @@ def _connect(with_db: bool = True) -> Any:
         cursorclass=DictCursor,
         autocommit=True,
         connect_timeout=8,
+        read_timeout=STATEMENT_TIMEOUT_S,
+        write_timeout=STATEMENT_TIMEOUT_S,
     )
     if with_db:
         kwargs["database"] = cfg["database"]
@@ -169,9 +182,25 @@ def _connect(with_db: bool = True) -> Any:
         ) from e
 
 
-# Opening a connection costs ~300 ms (more with TLS): reuse them.
-_pool: "queue.LifoQueue[Any]" = queue.LifoQueue()
-POOL_MAX = 10
+# ---------------------------------------------------------------------------
+# Connection pool. Opening a connection costs ~300 ms (more with TLS), so connections are reused:
+# - a connection idle for more than IDLE_CHECK_S is pinged before reuse (hosted servers drop idle ones),
+#   a recently used one is not (no extra round trip on every query);
+# - connections are recycled after MAX_LIFETIME_S;
+# - a query that fails because a reused connection had died is retried once on a new connection.
+# ---------------------------------------------------------------------------
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+
+
+POOL_MAX = _env_int("DB_POOL_SIZE", 10)
+IDLE_CHECK_S = 30
+MAX_LIFETIME_S = 30 * 60
+_pool: "queue.LifoQueue[tuple]" = queue.LifoQueue()  # (connection, created_at, last_used_at)
+_stats = {"opened": 0, "reused": 0, "recycled": 0, "dead": 0, "retried": 0}
 
 
 def _alive(conn: Any) -> bool:
@@ -179,7 +208,7 @@ def _alive(conn: Any) -> bool:
         if psycopg is not None and isinstance(conn, psycopg.Connection):
             if conn.closed or conn.broken:
                 return False
-            conn.execute("SELECT 1")  # hosted servers drop idle connections
+            conn.execute("SELECT 1")
         else:
             conn.ping()  # a dead connection fails here and the caller opens a new one
         return True
@@ -187,16 +216,50 @@ def _alive(conn: Any) -> bool:
         return False
 
 
+def _close(conn: Any) -> None:
+    with contextlib.suppress(Exception):
+        conn.close()
+
+
+def _checkout(fresh: bool) -> tuple:
+    now = time.monotonic()
+    while not fresh:
+        try:
+            conn, created, last_used = _pool.get_nowait()
+        except queue.Empty:
+            break
+        if now - created > MAX_LIFETIME_S:
+            _stats["recycled"] += 1
+            _close(conn)
+        elif now - last_used > IDLE_CHECK_S and not _alive(conn):
+            _stats["dead"] += 1
+            _close(conn)
+        else:
+            _stats["reused"] += 1
+            return conn, created
+    _stats["opened"] += 1
+    return _connect(), now
+
+
+def pool_stats() -> Dict[str, int]:
+    return {"size": _pool.qsize(), "max": POOL_MAX, **_stats}
+
+
+def _connection_lost(error: BaseException) -> bool:
+    """The connection was already gone before the statement ran (safe to retry it on a new one)."""
+    if isinstance(error, pymysql.err.InterfaceError):
+        return True
+    if isinstance(error, pymysql.err.OperationalError):
+        return bool(error.args) and error.args[0] in (2006, 2055)  # server has gone away / lost at handshake
+    if psycopg is not None and isinstance(error, psycopg.OperationalError):
+        msg = str(error).lower()
+        return "closed" in msg or "terminat" in msg or "server closed the connection" in msg
+    return False
+
+
 @contextlib.contextmanager
-def connection() -> Iterator[Any]:
-    try:
-        conn = _pool.get_nowait()
-        if not _alive(conn):
-            with contextlib.suppress(Exception):
-                conn.close()
-            conn = _connect()
-    except queue.Empty:
-        conn = _connect()
+def connection(fresh: bool = False) -> Iterator[Any]:
+    conn, created = _checkout(fresh)
     reusable = True
     try:
         yield conn
@@ -204,10 +267,23 @@ def connection() -> Iterator[Any]:
         reusable = False
         raise DatabaseError(f"Erreur base de données : {e}") from e
     finally:
-        if reusable and _pool.qsize() < POOL_MAX:
-            _pool.put(conn)
+        if reusable and _pool.qsize() < POOL_MAX and not getattr(conn, "closed", False):
+            _pool.put((conn, created, time.monotonic()))
         else:
-            conn.close()
+            _close(conn)
+
+
+def _with_retry(fn):
+    """Runs fn(cursor); retried once on a new connection if a pooled one turns out to be dead."""
+    for attempt in (0, 1):
+        try:
+            with connection(fresh=attempt == 1) as conn, conn.cursor() as cur:
+                return fn(cur)
+        except DatabaseError as e:
+            if attempt == 0 and e.__cause__ is not None and _connection_lost(e.__cause__):
+                _stats["retried"] += 1
+                continue
+            raise
 
 
 _init_lock = threading.Lock()
@@ -226,9 +302,11 @@ def ensure_initialized() -> None:
 
 def query(sql: str, params: Any = None) -> List[Dict[str, Any]]:
     ensure_initialized()
-    with connection() as conn, conn.cursor() as cur:
+
+    def run(cur):
         _run(cur, sql, params)
         return list(cur.fetchall())
+    return _with_retry(run)
 
 
 def query_one(sql: str, params: Any = None) -> Optional[Dict[str, Any]]:
@@ -238,8 +316,7 @@ def query_one(sql: str, params: Any = None) -> Optional[Dict[str, Any]]:
 
 def execute(sql: str, params: Any = None) -> int:
     ensure_initialized()
-    with connection() as conn, conn.cursor() as cur:
-        return _run(cur, sql, params)
+    return _with_retry(lambda cur: _run(cur, sql, params))
 
 
 class OAuthStateStore:
@@ -633,25 +710,10 @@ def _create_schema() -> None:
             pass  # hosted databases often forbid CREATE DATABASE; the database already exists there
         finally:
             server.close()
-    with connection() as conn, conn.cursor() as cur:
-        for stmt in PG_SCHEMA if pg else SCHEMA:
-            cur.execute(stmt)
-        if not pg:
-            cur.execute("ALTER TABLE user_profiles ALTER cover_theme SET DEFAULT 'nebula'")
-            # Generated initials avatars follow the brand colour.
-            cur.execute(
-                "UPDATE users SET avatar=REPLACE(avatar, 'background=2563eb', 'background=7c3aed') "
-                "WHERE avatar LIKE 'https://ui-avatars.com/%background=2563eb%'"
-            )
+    # Tables, indexes and data fixes: versioned migrations, each applied once (see backend/migrations.py).
+    from backend import migrations
+    migrations.migrate()
     if not pg:
         imported = _migrate_legacy_json()
         if imported:
             print(f"[Vasco] {imported} compte(s) importé(s) de users_db.json vers MySQL.")
-    # Every user gets a profile + stats row.
-    first_name = "SPLIT_PART(name, ' ', 1)" if pg else "SUBSTRING_INDEX(name, ' ', 1)"
-    execute(
-        f"""INSERT IGNORE INTO user_profiles (user_id, first_name, last_name)
-           SELECT id, {first_name}, TRIM(SUBSTRING(name, CHAR_LENGTH({first_name}) + 1))
-           FROM users"""
-    )
-    execute("INSERT IGNORE INTO user_stats (user_id) SELECT id FROM users")

@@ -40,6 +40,11 @@ class FakeAdapter(BaseAdapter):
                 yield {"type": "text", "text": action[1]}
             elif kind == "sleep":
                 await asyncio.sleep(action[1])
+            elif kind == "stream":  # ("stream", n_chunks, delay): a steady flow of tokens
+                for _ in range(action[1]):
+                    await asyncio.sleep(action[2])
+                    result.text += "mot "
+                    yield {"type": "text", "text": "mot "}
             elif kind == "raise":
                 raise action[1]
             elif kind == "calls":
@@ -245,6 +250,32 @@ def test_cancel_request_stops_the_run(client, user, monkeypatch):
     assert time.monotonic() - t < 3
     assert of(events, "done")[0]["status"] == "cancelled"
     assert db.query_one("SELECT status FROM agent_runs WHERE id=%s", (rid,))["status"] == "cancelled"
+
+
+def test_cancel_stops_a_steadily_streaming_answer(client, user, monkeypatch):
+    """Regression (seen in production): tokens arriving without pauses must not hide the cancel flag."""
+    rid = uuid.uuid4().hex[:16]
+    monkeypatch.setattr(runner, "CANCEL_POLL_S", 0.2)
+    uid = user["user"]["id"]
+    adapter = FakeAdapter([[("stream", 400, 0.02)]])  # ~8 s of continuous text
+    monkeypatch.setattr(runner, "build_adapter", lambda **_: adapter)
+
+    async def scenario():
+        events, asked = [], False
+        async for ev in runner.run_agent(provider="anthropic", model="claude-opus-5-5",
+                                         messages=[{"role": "user", "content": "x"}], attachments=[],
+                                         deep_think=False, web_search=False, image_mode=False,
+                                         custom_system_prompt="", run_id=rid, user_id=uid):
+            events.append(ev)
+            if ev["type"] == "text" and not asked:
+                asked = True
+                await asyncio.to_thread(runs.request_cancel, rid, uid)
+        return events
+
+    t = time.monotonic()
+    events = asyncio.run(scenario())
+    assert time.monotonic() - t < 2
+    assert of(events, "done")[0]["status"] == "cancelled" and len(of(events, "text")) < 100
 
 
 def test_runs_are_recorded_with_tokens_and_cost(client, user, monkeypatch):

@@ -21,3 +21,7 @@ backend/users_db*.json
 vasco-llm/build/
 *.gguf
 *.safetensors
+
+# Local database backups (personal data)
+backups/
+*.vbak

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 import websockets
 from dotenv import load_dotenv
+from backend.settings import reload_env
 from fastapi import WebSocket, WebSocketDisconnect
 
 from backend.agent.llm import _gemini_schema
@@ -57,7 +58,7 @@ LIVE_SYSTEM = """نتا فاسكو، مساعد ذكي ومغربي، كتهضر
 
 
 def _key() -> str:
-    load_dotenv(ENV_PATH, override=True)
+    reload_env()
     return os.getenv("GEMINI_API_KEY", "").strip()
 
 

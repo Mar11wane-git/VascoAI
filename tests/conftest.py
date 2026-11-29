@@ -1,7 +1,8 @@
-"""Test setup: the API runs against a separate MySQL database (default "vasco_test"), never the real one.
+"""Test setup: the API runs against a separate test database, never the real one.
 
-Locally: a MySQL server on 127.0.0.1 (same credentials as .env). In CI: the MySQL service container.
-Set VASCO_TEST_DB to change the database name."""
+MySQL (default): database VASCO_TEST_DB ("vasco_test") on 127.0.0.1 with the .env credentials;
+in CI the MySQL service container.
+PostgreSQL: set VASCO_TEST_DATABASE_URL=postgresql://user@host:port/vasco_test (CI runs both)."""
 import os
 import sys
 import uuid
@@ -9,12 +10,20 @@ import uuid
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-# Must happen before `backend` is imported: load_dotenv() never overrides variables already set.
-os.environ["MYSQL_DATABASE"] = os.getenv("VASCO_TEST_DB", "vasco_test")
-os.environ.setdefault("MYSQL_HOST", "127.0.0.1")  # forces MySQL even if .env has a PostgreSQL URL
-os.environ.pop("MYSQL_URL", None)
-for name in ("DATABASE_URL", "POSTGRES_URL"):
-    os.environ[name] = ""
+# Must happen before `backend` is imported: load_dotenv() never overrides variables already set
+# (even set to ""), so these also mask whatever .env contains.
+PG_TEST_URL = os.getenv("VASCO_TEST_DATABASE_URL", "").strip()
+if PG_TEST_URL:
+    os.environ["DATABASE_URL"] = PG_TEST_URL
+    os.environ["POSTGRES_URL"] = ""
+    os.environ["MYSQL_HOST"] = ""
+    os.environ["MYSQL_URL"] = ""
+else:
+    os.environ["MYSQL_DATABASE"] = os.getenv("VASCO_TEST_DB", "vasco_test")
+    os.environ.setdefault("MYSQL_HOST", "127.0.0.1")  # forces MySQL even if .env has a PostgreSQL URL
+    os.environ.pop("MYSQL_URL", None)
+    for name in ("DATABASE_URL", "POSTGRES_URL"):
+        os.environ[name] = ""
 
 import pytest  # noqa: E402
 

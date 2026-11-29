@@ -7,6 +7,7 @@ import urllib.parse
 from typing import List, Dict, Any, Optional, Tuple
 import httpx
 from dotenv import load_dotenv, set_key
+from backend.settings import reload_env
 from backend.darija import (
     detect_conversation_language,
     AUTO_MULTILINGUAL_AND_DARIJA_PROMPT,
@@ -110,7 +111,7 @@ PROVIDERS_CATALOG = [
 
 def get_api_keys_status() -> Dict[str, Any]:
     """Returns which API keys are currently configured (masked)."""
-    load_dotenv(ENV_PATH, override=True)
+    reload_env()
     keys = [
         "GEMINI_API_KEY",
         "OPENAI_API_KEY",
@@ -576,7 +577,7 @@ async def generate_vasco_response(
     Main orchestrator that routes the user's request to the selected AI provider & model,
     automatically detecting language (Moroccan Darija, Arabic, French, English) from the conversation.
     """
-    load_dotenv(ENV_PATH, override=True)
+    reload_env()
 
     # Handle direct AI Image Generation mode if toggled
     if image_generation_mode and messages:

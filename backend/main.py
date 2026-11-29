@@ -51,6 +51,7 @@ from backend.auth import (
 from backend import security
 from backend.security import RateLimited
 from backend.agent import runs as agent_runs
+from backend import maintenance, migrations
 from backend.observability import RequestLogMiddleware, setup_logging
 
 setup_logging()
@@ -70,8 +71,9 @@ from backend import conversations
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
-        await run_in_threadpool(db.init_db)
+        await run_in_threadpool(db.init_db)  # also applies pending migrations
         print(f"[Vasco] Base de données prête : {db.describe()}")
+        await run_in_threadpool(maintenance.run_if_due)
     except db.DatabaseError as e:
         # Serve anyway: the schema is created on the first query once the database is reachable.
         print(f"[Vasco] ⚠️ Base de données indisponible au démarrage : {e}")
@@ -1078,19 +1080,27 @@ def api_admin_stats(hours: int = 24, user: Dict[str, Any] = Depends(require_user
     """Monitoring for administrators (ADMIN_EMAILS): runs, error rate and codes, latency, tools, spend."""
     if not can_manage_server_keys(user):
         raise HTTPException(status_code=403, detail="Réservé aux administrateurs.")
-    return agent_runs.admin_stats(max(1, min(hours, 24 * 31)))
+    stats = agent_runs.admin_stats(max(1, min(hours, 24 * 31)))
+    stats["database"] = {"engine": "postgresql" if db.is_postgres() else "mysql",
+                         "schema": migrations.status(), "pool": db.pool_stats()}
+    return stats
 
 
 @app.get("/api/health")
 def api_health():
-    """For uptime monitors: 200 when the API and its database answer, 503 otherwise."""
+    """For uptime monitors: 200 when the API and its database answer, 503 otherwise.
+    Also the hourly trigger of the database housekeeping (backend/maintenance.py)."""
+    schema = 0
     try:
         db.query_one("SELECT 1 AS ok")
+        schema = migrations.current_version()
         db_ok = True
     except db.DatabaseError:
         db_ok = False
+    if db_ok:
+        maintenance.run_if_due()
     body = {"status": "ok" if db_ok else "degraded", "database": "ok" if db_ok else "unavailable",
-            "version": app.version}
+            "schema_version": schema, "schema_latest": migrations.MIGRATIONS[-1].version, "version": app.version}
     return JSONResponse(status_code=200 if db_ok else 503, content=body,
                         headers={"Cache-Control": "no-store"})
 

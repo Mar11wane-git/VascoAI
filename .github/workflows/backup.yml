@@ -1,0 +1,54 @@
+name: Database backup
+
+# Nightly encrypted backup of the production database, kept 14 days as a workflow artifact.
+# The repository is public, so artifacts can be downloaded by anyone with read access: the file is
+# encrypted with BACKUP_ENCRYPTION_KEY (python -m backend.backup key) and useless without it.
+#
+# Repository secrets (Settings -> Secrets and variables -> Actions):
+#   BACKUP_DATABASE_URL     the production PostgreSQL URL (Neon)
+#   BACKUP_ENCRYPTION_KEY   Fernet key; keep a copy somewhere safe, it is needed to restore
+# Restore: python -m backend.backup restore --in vasco-YYYY-MM-DD.vbak --replace
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
+      BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+    steps:
+      - name: Check configuration
+        id: cfg
+        run: |
+          if [ -z "$DATABASE_URL" ] || [ -z "$BACKUP_ENCRYPTION_KEY" ]; then
+            echo "Secrets BACKUP_DATABASE_URL / BACKUP_ENCRYPTION_KEY not set: nothing to back up."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.ready == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.cfg.outputs.ready == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+      - if: steps.cfg.outputs.ready == 'true'
+        run: pip install -r requirements.txt
+      - name: Export (encrypted)
+        if: steps.cfg.outputs.ready == 'true'
+        run: python -m backend.backup export --out "vasco-$(date -u +%F).vbak"
+      - uses: actions/upload-artifact@v4
+        if: steps.cfg.outputs.ready == 'true'
+        with:
+          name: vasco-db-backup
+          path: vasco-*.vbak
+          retention-days: 14
+          if-no-files-found: error
