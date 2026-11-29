@@ -1,14 +1,24 @@
 /**
  * Plays and exports the AI reels made by the create_video tool, entirely in the browser (free):
- *   AI images (Pollinations) + voice-over (/api/tts) + Ken Burns motion, crossfades and captions,
- *   drawn on a <canvas>; "Télécharger" records the canvas and the voice with MediaRecorder (MP4 when supported).
+ *   AI images (one reference sheet keeps the character identical) + voice-over (/api/tts, with word timings)
+ *   + generated background music, drawn on a <canvas> with Ken Burns motion, transitions and captions that
+ *   appear word by word as they are spoken. Formats 9:16 / 16:9 / 1:1.
+ *   "Télécharger" encodes an MP4 with WebCodecs (faster than real time), or records it while it plays where
+ *   WebCodecs is missing. "Enregistrer en ligne" keeps it in the account's cloud storage, when configured.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, Loader2, Pause, Play, RotateCcw } from 'lucide-react';
+import { Check, Cloud, Copy, Download, Loader2, Music2, Pause, Play, RotateCcw } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
+import {
+  MOOD_LABELS, captionsByLength, captionsFromWords, mixTrack, renderMusic, resolveMood, transitionFor,
+} from '../lib/reelAudio.js';
+import {
+  exportWithWebCodecs, fixMp4Duration, flattenMp4, pickRecorderMime, reelFileName, webCodecsSupported,
+} from '../lib/reelExport.js';
 import './reel.css';
 
-const FADE = 0.45;      // crossfade between scenes (s)
+const SIZES = { '9:16': [720, 1280], '16:9': [1280, 720], '1:1': [1024, 1024] };
+const FADE = 0.5;       // transition between scenes (s)
 const TAIL = 0.35;      // pause after each narration (s)
 const MIN_SCENE = 2.4;  // shortest scene (s)
 const TITLE_TIME = 2.0; // title banner duration (s)
@@ -20,12 +30,22 @@ function audioCtx() {
   return sharedCtx;
 }
 
+let cloudConfig = null; // fetched once per page
+function getCloudConfig() {
+  if (!cloudConfig) {
+    cloudConfig = apiFetch('/api/videos/config').then((r) => (r.ok ? r.json() : { enabled: false }))
+      .catch(() => ({ enabled: false }));
+  }
+  return cloudConfig;
+}
+
 function loadImage(url, tries = 4) {
   return new Promise((resolve) => {
+    if (!url) return resolve(null);
     let n = 0;
     const attempt = () => {
       const img = new Image();
-      img.crossOrigin = 'anonymous'; // needed to record the canvas
+      img.crossOrigin = 'anonymous'; // needed to encode the canvas
       img.onload = () => resolve(img);
       img.onerror = () => (++n < tries ? setTimeout(attempt, 2000 * n) : resolve(null));
       img.src = n ? `${url}&retry=${n}` : url;
@@ -34,42 +54,24 @@ function loadImage(url, tries = 4) {
   });
 }
 
+/** Voice of one scene: decoded audio + the time of each spoken word (for synced captions). */
 async function loadVoice(ctx, text, voice) {
   for (let i = 0; i < 3; i++) {
     try {
       const res = await apiFetch('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice }),
+        body: JSON.stringify({ text, voice, timed: true }),
       });
-      if (res.ok) return await ctx.decodeAudioData(await res.arrayBuffer());
+      if (res.ok) {
+        const data = await res.json();
+        const bytes = Uint8Array.from(atob(data.audio), (c) => c.charCodeAt(0));
+        return { buffer: await ctx.decodeAudioData(bytes.buffer), words: data.words || [] };
+      }
     } catch (_) { /* retry */ }
     await new Promise((r) => setTimeout(r, 800 * (i + 1)));
   }
-  return null;
-}
-
-/** Splits a narration into short caption chunks, timed in proportion to their length. */
-function captionChunks(text, duration) {
-  const words = text.split(/\s+/).filter(Boolean);
-  const chunks = [];
-  let cur = [];
-  for (const w of words) {
-    cur.push(w);
-    if (cur.length >= 4 || cur.join(' ').length > 24 || /[.!?؟،,]$/.test(w)) {
-      chunks.push(cur.join(' '));
-      cur = [];
-    }
-  }
-  if (cur.length) chunks.push(cur.join(' '));
-  const total = chunks.reduce((a, c) => a + c.length, 0) || 1;
-  let t = 0;
-  return chunks.map((c) => {
-    const d = (c.length / total) * duration;
-    const chunk = { text: c, start: t, end: t + d };
-    t += d;
-    return chunk;
-  });
+  return { buffer: null, words: [] };
 }
 
 function wrapLines(ctx, text, maxWidth) {
@@ -111,21 +113,68 @@ function drawScene(ctx, seg, i, t, W, H) {
   }
 }
 
+const ease = (q) => (q < 0.5 ? 2 * q * q : 1 - (-2 * q + 2) ** 2 / 2);
+
+/** Scene `idx` coming in over scene idx-1; q goes 0 -> 1 over FADE seconds. */
+function drawTransition(ctx, tl, idx, local, W, H) {
+  const prev = tl.segs[idx - 1];
+  const cur = tl.segs[idx];
+  const q = Math.min(1, Math.max(0, local / FADE));
+  const e = ease(q);
+  const tPrev = local + prev.dur; // the previous scene keeps moving under the transition
+  switch (transitionFor(tl.transition, idx)) {
+    case 'slide':
+      ctx.save(); ctx.translate(-W * e, 0); drawScene(ctx, prev, idx - 1, tPrev, W, H); ctx.restore();
+      ctx.save(); ctx.translate(W * (1 - e), 0); drawScene(ctx, cur, idx, local, W, H); ctx.restore();
+      break;
+    case 'zoom':
+      drawScene(ctx, prev, idx - 1, tPrev, W, H);
+      ctx.save();
+      ctx.globalAlpha = e;
+      ctx.translate(W / 2, H / 2);
+      ctx.scale(1.25 - 0.25 * e, 1.25 - 0.25 * e);
+      ctx.translate(-W / 2, -H / 2);
+      drawScene(ctx, cur, idx, local, W, H);
+      ctx.restore();
+      break;
+    case 'wipe':
+      drawScene(ctx, prev, idx - 1, tPrev, W, H);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, W * e, H);
+      ctx.clip();
+      drawScene(ctx, cur, idx, local, W, H);
+      ctx.restore();
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      if (e > 0 && e < 1) ctx.fillRect(W * e - 2, 0, 4, H);
+      break;
+    case 'dip':
+      if (q < 0.5) drawScene(ctx, prev, idx - 1, tPrev, W, H);
+      else drawScene(ctx, cur, idx, local, W, H);
+      ctx.fillStyle = `rgba(0,0,0,${q < 0.5 ? q * 2 : (1 - q) * 2})`;
+      ctx.fillRect(0, 0, W, H);
+      break;
+    default: // fade
+      drawScene(ctx, prev, idx - 1, tPrev, W, H);
+      ctx.globalAlpha = e;
+      drawScene(ctx, cur, idx, local, W, H);
+      ctx.globalAlpha = 1;
+  }
+}
+
+const FONT = '"Segoe UI", "Noto Sans Arabic", system-ui, -apple-system, sans-serif';
+
 function drawFrame(ctx, tl, t, W, H, title) {
-  ctx.clearRect(0, 0, W, H);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, W, H);
   const found = tl.segs.findIndex((s) => t < s.start + s.dur);
   const idx = found === -1 ? tl.segs.length - 1 : found;
   const seg = tl.segs[idx];
   const local = t - seg.start;
-  if (idx > 0 && local < FADE) {
-    const prev = tl.segs[idx - 1];
-    drawScene(ctx, prev, idx - 1, t - prev.start, W, H);
-    ctx.globalAlpha = local / FADE;
-    drawScene(ctx, seg, idx, local, W, H);
-    ctx.globalAlpha = 1;
-  } else drawScene(ctx, seg, idx, local, W, H);
+  if (idx > 0 && local < FADE) drawTransition(ctx, tl, idx, local, W, H);
+  else drawScene(ctx, seg, idx, local, W, H);
 
   // Shade under the captions so white text stays readable on any image.
   const shade = ctx.createLinearGradient(0, H * 0.5, 0, H);
@@ -134,12 +183,10 @@ function drawFrame(ctx, tl, t, W, H, title) {
   ctx.fillStyle = shade;
   ctx.fillRect(0, H * 0.5, W, H * 0.5);
 
-  const fontFamily = '"Segoe UI", "Noto Sans Arabic", system-ui, -apple-system, sans-serif';
-  // Title banner
   if (title && t < TITLE_TIME) {
     const a = Math.min(1, t / 0.25, (TITLE_TIME - t) / 0.4);
     const size = Math.round(Math.min(W, H) * 0.062);
-    ctx.font = `800 ${size}px ${fontFamily}`;
+    ctx.font = `800 ${size}px ${FONT}`;
     ctx.direction = ARABIC.test(title) ? 'rtl' : 'ltr';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -157,33 +204,37 @@ function drawFrame(ctx, tl, t, W, H, title) {
     ctx.globalAlpha = 1;
   }
 
-  // Captions
-  const chunk = seg.chunks.find((c) => local >= c.start && local < c.end + 0.05);
+  // Captions: the words appear as they are spoken (word timings from the voice), or the whole line.
+  const chunk = seg.chunks.find((c) => local >= c.start && local < c.end);
   if (chunk) {
-    const size = Math.round(Math.min(W, H) * (H > W ? 0.078 : 0.06));
-    const pop = Math.min(1, (local - chunk.start) / 0.12);
-    ctx.save();
-    ctx.translate(W / 2, H * (H > W ? 0.74 : 0.82));
-    ctx.scale(0.85 + 0.15 * pop, 0.85 + 0.15 * pop);
-    ctx.font = `900 ${size}px ${fontFamily}`;
-    ctx.direction = ARABIC.test(chunk.text) ? 'rtl' : 'ltr';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.lineJoin = 'round';
-    const lines = wrapLines(ctx, chunk.text, W * 0.86);
-    lines.forEach((l, k) => {
-      const y = (k - (lines.length - 1) / 2) * size * 1.2;
-      ctx.lineWidth = size * 0.2;
-      ctx.strokeStyle = '#000';
-      ctx.strokeText(l, 0, y);
-      ctx.fillStyle = k === 0 ? '#fff' : '#ffd400';
-      ctx.fillText(l, 0, y);
-    });
-    ctx.restore();
+    const spoken = chunk.words.length ? chunk.words.filter((w) => w.start <= local + 0.04) : [];
+    const text = chunk.words.length ? spoken.map((w) => w.w).join(' ') : chunk.text;
+    if (text) {
+      const lastStart = spoken.length ? spoken[spoken.length - 1].start : chunk.start;
+      const size = Math.round(Math.min(W, H) * (H > W ? 0.078 : 0.06));
+      const pop = Math.min(1, (local - lastStart) / 0.12);
+      ctx.save();
+      ctx.translate(W / 2, H * (H > W ? 0.74 : 0.82));
+      ctx.scale(0.92 + 0.08 * pop, 0.92 + 0.08 * pop);
+      ctx.font = `900 ${size}px ${FONT}`;
+      ctx.direction = ARABIC.test(text) ? 'rtl' : 'ltr';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+      const lines = wrapLines(ctx, text, W * 0.86);
+      lines.forEach((l, k) => {
+        const y = (k - (lines.length - 1) / 2) * size * 1.2;
+        ctx.lineWidth = size * 0.2;
+        ctx.strokeStyle = '#000';
+        ctx.strokeText(l, 0, y);
+        ctx.fillStyle = k === lines.length - 1 ? '#ffd400' : '#fff';
+        ctx.fillText(l, 0, y);
+      });
+      ctx.restore();
+    }
   }
 
-  // Watermark
-  ctx.font = `700 ${Math.round(Math.min(W, H) * 0.03)}px ${fontFamily}`;
+  ctx.font = `700 ${Math.round(Math.min(W, H) * 0.03)}px ${FONT}`;
   ctx.direction = 'ltr';
   ctx.textAlign = 'right';
   ctx.textBaseline = 'bottom';
@@ -191,300 +242,125 @@ function drawFrame(ctx, tl, t, W, H, title) {
   ctx.fillText('Vasco AI', W - W * 0.03, H - H * 0.02);
 }
 
-/**
- * MediaRecorder writes fragmented MP4 whose header says "duration 0", which some apps (galleries, Instagram)
- * reject or show as 0:00. Writes the real duration into mvhd / tkhd / mdhd / mehd, in place.
- */
-function fixMp4Duration(buf, seconds) {
-  const v = new DataView(buf);
-  let movieScale = 1000;
-  const put = (off, ver, value) => {
-    const n = Math.round(value);
-    if (ver === 1) {
-      v.setUint32(off, Math.floor(n / 2 ** 32));
-      v.setUint32(off + 4, n >>> 0);
-    } else v.setUint32(off, Math.min(n, 0xffffffff));
-  };
-  const walk = (start, end) => {
-    let p = start;
-    while (p + 8 <= end) {
-      let size = v.getUint32(p);
-      const type = String.fromCharCode(v.getUint8(p + 4), v.getUint8(p + 5), v.getUint8(p + 6), v.getUint8(p + 7));
-      let hdr = 8;
-      if (size === 1) { size = v.getUint32(p + 8) * 2 ** 32 + v.getUint32(p + 12); hdr = 16; }
-      if (size === 0) size = end - p;
-      if (size < hdr || p + size > end) return;
-      const b = p + hdr; // start of the box body (version byte)
-      const ver = v.getUint8(b);
-      if (['moov', 'trak', 'mdia', 'mvex'].includes(type)) walk(b, p + size);
-      else if (type === 'mvhd') {
-        movieScale = v.getUint32(ver === 1 ? b + 20 : b + 12);
-        put(ver === 1 ? b + 24 : b + 16, ver, seconds * movieScale);
-      } else if (type === 'tkhd') put(ver === 1 ? b + 28 : b + 20, ver, seconds * movieScale);
-      else if (type === 'mdhd') {
-        const scale = v.getUint32(ver === 1 ? b + 20 : b + 12);
-        put(ver === 1 ? b + 24 : b + 16, ver, seconds * scale);
-      } else if (type === 'mehd') put(b + 4, ver, seconds * movieScale);
-      p += size;
-    }
-  };
-  try { walk(0, buf.byteLength); } catch (_) { /* leave the file as recorded */ }
-  return buf;
-}
-
-/* ---------- Fragmented MP4 -> regular MP4 (moov first, one sample table per track) ---------- */
-
-const u32 = (n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
-const str4 = (s) => [...s].map((c) => c.charCodeAt(0));
-function box(type, ...parts) {
-  const body = parts.flatMap((p) => (p instanceof Uint8Array ? [p] : [Uint8Array.from(p)]));
-  const size = 8 + body.reduce((a, p) => a + p.length, 0);
-  const out = new Uint8Array(size);
-  out.set([...u32(size), ...str4(type)], 0);
-  let o = 8;
-  for (const p of body) { out.set(p, o); o += p.length; }
-  return out;
-}
-const fullBox = (type, version, flags, ...parts) => box(type, [version, (flags >> 16) & 255, (flags >> 8) & 255, flags & 255], ...parts);
-
-function readBoxes(bytes, start, end) {
-  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const list = [];
-  let p = start;
-  while (p + 8 <= end) {
-    let size = v.getUint32(p);
-    let hdr = 8;
-    if (size === 1) { size = v.getUint32(p + 8) * 2 ** 32 + v.getUint32(p + 12); hdr = 16; }
-    if (size === 0) size = end - p;
-    if (size < hdr || p + size > end) throw new Error('bad box');
-    list.push({ type: String.fromCharCode(...bytes.subarray(p + 4, p + 8)), start: p, body: p + hdr, end: p + size });
-    p += size;
+function deliverFile(blob, name, title) {
+  const file = new File([blob], name, { type: blob.type });
+  const touch = window.matchMedia?.('(pointer: coarse)').matches;
+  if (touch && navigator.canShare?.({ files: [file] })) {
+    return navigator.share({ files: [file], title: title || 'Vasco' }).catch(() => {});
   }
-  return list;
-}
-
-/** Rebuilds the MediaRecorder fragmented MP4 as a regular MP4. Returns null if the file is not fragmented. */
-function flattenMp4(buf) {
-  const bytes = new Uint8Array(buf);
-  const v = new DataView(buf);
-  const top = readBoxes(bytes, 0, bytes.length);
-  const ftyp = top.find((b) => b.type === 'ftyp');
-  const moov = top.find((b) => b.type === 'moov');
-  if (!ftyp || !moov || !top.some((b) => b.type === 'moof')) return null;
-  const kids = (b) => readBoxes(bytes, b.body, b.end);
-  const child = (b, t) => kids(b).find((k) => k.type === t);
-  const raw = (b) => bytes.subarray(b.start, b.end);
-
-  const moovKids = kids(moov);
-  const trex = {};
-  const mvex = moovKids.find((b) => b.type === 'mvex');
-  if (mvex) for (const t of kids(mvex).filter((b) => b.type === 'trex')) {
-    trex[v.getUint32(t.body + 4)] = { dur: v.getUint32(t.body + 12), size: v.getUint32(t.body + 16), flags: v.getUint32(t.body + 20) };
-  }
-  const tracks = {};
-  const traks = moovKids.filter((b) => b.type === 'trak');
-  for (const trak of traks) {
-    const tkhd = child(trak, 'tkhd');
-    const id = v.getUint32(tkhd.body + (bytes[tkhd.body] === 1 ? 20 : 12));
-    tracks[id] = { trak, samples: [] };
-  }
-
-  // Collect every sample (offset, size, duration, flags, composition offset) from the fragments.
-  for (const moof of top.filter((b) => b.type === 'moof')) {
-    for (const traf of kids(moof).filter((b) => b.type === 'traf')) {
-      const tfhd = child(traf, 'tfhd');
-      const tf = v.getUint32(tfhd.body) & 0xffffff;
-      const id = v.getUint32(tfhd.body + 4);
-      const d = trex[id] || { dur: 0, size: 0, flags: 0 };
-      let o = tfhd.body + 8;
-      let base = moof.start;
-      if (tf & 0x1) { base = v.getUint32(o) * 2 ** 32 + v.getUint32(o + 4); o += 8; }
-      if (tf & 0x2) o += 4;
-      let defDur = d.dur; let defSize = d.size; let defFlags = d.flags;
-      if (tf & 0x8) { defDur = v.getUint32(o); o += 4; }
-      if (tf & 0x10) { defSize = v.getUint32(o); o += 4; }
-      if (tf & 0x20) { defFlags = v.getUint32(o); o += 4; }
-      const track = tracks[id];
-      if (!track) continue;
-      for (const trun of kids(traf).filter((b) => b.type === 'trun')) {
-        const ver = bytes[trun.body];
-        const rf = v.getUint32(trun.body) & 0xffffff;
-        const count = v.getUint32(trun.body + 4);
-        let q = trun.body + 8;
-        let pos = base;
-        if (rf & 0x1) { pos = base + v.getInt32(q); q += 4; }
-        let firstFlags = null;
-        if (rf & 0x4) { firstFlags = v.getUint32(q); q += 4; }
-        for (let i = 0; i < count; i++) {
-          let dur = defDur; let size = defSize; let flags = i === 0 && firstFlags !== null ? firstFlags : defFlags; let cto = 0;
-          if (rf & 0x100) { dur = v.getUint32(q); q += 4; }
-          if (rf & 0x200) { size = v.getUint32(q); q += 4; }
-          if (rf & 0x400) { flags = v.getUint32(q); q += 4; }
-          if (rf & 0x800) { cto = ver === 0 ? v.getUint32(q) : v.getInt32(q); q += 4; }
-          track.samples.push({ pos, size, dur, sync: !(flags & 0x10000), cto });
-          pos += size;
-        }
-      }
-    }
-  }
-
-  const mvhd = moovKids.find((b) => b.type === 'mvhd');
-  const movieScale = v.getUint32(mvhd.body + (bytes[mvhd.body] === 1 ? 20 : 12));
-  const order = Object.keys(tracks).map(Number).filter((id) => tracks[id].samples.length);
-  if (!order.length) return null;
-  // Chrome sometimes writes audio frames with a 0 duration; give them the track's usual frame duration.
-  for (const id of order) {
-    const counts = {};
-    for (const s of tracks[id].samples) if (s.dur) counts[s.dur] = (counts[s.dur] || 0) + 1;
-    const usual = Number(Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0] || 0);
-    if (usual) for (const s of tracks[id].samples) if (!s.dur) s.dur = usual;
-  }
-
-  const build = (chunkOffsets) => {
-    let movieDur = 0;
-    const trakBoxes = order.map((id, ti) => {
-      const { trak, samples } = tracks[id];
-      const mdia = child(trak, 'mdia');
-      const mdhd = child(mdia, 'mdhd');
-      const scale = v.getUint32(mdhd.body + (bytes[mdhd.body] === 1 ? 20 : 12));
-      const total = samples.reduce((a, s) => a + s.dur, 0);
-      const inMovie = Math.round((total / scale) * movieScale);
-      movieDur = Math.max(movieDur, inMovie);
-      const minf = child(mdia, 'minf');
-      const stbl = child(minf, 'stbl');
-      const stts = [];
-      for (const s of samples) {
-        const last = stts[stts.length - 1];
-        if (last && last[1] === s.dur) last[0]++; else stts.push([1, s.dur]);
-      }
-      const ctts = [];
-      for (const s of samples) {
-        const last = ctts[ctts.length - 1];
-        if (last && last[1] === s.cto) last[0]++; else ctts.push([1, s.cto]);
-      }
-      const hasCtts = samples.some((s) => s.cto !== 0);
-      const allSync = samples.every((s) => s.sync);
-      const newStbl = box('stbl',
-        raw(child(stbl, 'stsd')),
-        fullBox('stts', 0, 0, u32(stts.length), stts.flatMap(([c, d]) => [...u32(c), ...u32(d)])),
-        ...(hasCtts ? [fullBox('ctts', 1, 0, u32(ctts.length), ctts.flatMap(([c, o]) => [...u32(c), ...u32(o >>> 0)]))] : []),
-        ...(allSync ? [] : [fullBox('stss', 0, 0, ...(() => {
-          const idx = samples.map((s, i) => (s.sync ? i + 1 : 0)).filter(Boolean);
-          return [u32(idx.length), idx.flatMap(u32)];
-        })())]),
-        fullBox('stsc', 0, 0, u32(1), u32(1), u32(samples.length), u32(1)),
-        fullBox('stsz', 0, 0, u32(0), u32(samples.length), samples.flatMap((s) => u32(s.size))),
-        fullBox('stco', 0, 0, u32(1), u32(chunkOffsets[ti])));
-      const newMinf = box('minf', ...kids(minf).filter((b) => b.type !== 'stbl').map(raw), newStbl);
-      const mdhdCopy = raw(mdhd).slice();
-      const mv = new DataView(mdhdCopy.buffer);
-      if (mdhdCopy[8] === 1) { mv.setUint32(32, Math.floor(total / 2 ** 32)); mv.setUint32(36, total >>> 0); } else mv.setUint32(24, total);
-      const newMdia = box('mdia', mdhdCopy, ...kids(mdia).filter((b) => !['mdhd', 'minf'].includes(b.type)).map(raw), newMinf);
-      const tkhd = child(trak, 'tkhd');
-      const tkhdCopy = raw(tkhd).slice();
-      const tv = new DataView(tkhdCopy.buffer);
-      if (tkhdCopy[8] === 1) { tv.setUint32(36, Math.floor(inMovie / 2 ** 32)); tv.setUint32(40, inMovie >>> 0); } else tv.setUint32(28, inMovie);
-      return box('trak', tkhdCopy, ...kids(trak).filter((b) => !['tkhd', 'mdia'].includes(b.type)).map(raw), newMdia);
-    });
-    const mvhdCopy = raw(mvhd).slice();
-    const hv = new DataView(mvhdCopy.buffer);
-    if (mvhdCopy[8] === 1) { hv.setUint32(32, Math.floor(movieDur / 2 ** 32)); hv.setUint32(36, movieDur >>> 0); } else hv.setUint32(24, movieDur);
-    return box('moov', mvhdCopy, ...trakBoxes);
-  };
-
-  const sizes = order.map((id) => tracks[id].samples.reduce((a, s) => a + s.size, 0));
-  const ftypBytes = raw(ftyp);
-  const moovLen = build(order.map(() => 0)).length;
-  const dataStart = ftypBytes.length + moovLen + 8;
-  const offsets = [];
-  let acc = dataStart;
-  for (const s of sizes) { offsets.push(acc); acc += s; }
-  const newMoov = build(offsets);
-  const mdatSize = 8 + sizes.reduce((a, b) => a + b, 0);
-  const out = new Uint8Array(ftypBytes.length + newMoov.length + mdatSize);
-  out.set(ftypBytes, 0);
-  out.set(newMoov, ftypBytes.length);
-  out.set([...u32(mdatSize), ...str4('mdat')], ftypBytes.length + newMoov.length);
-  let w = dataStart;
-  for (const id of order) for (const s of tracks[id].samples) { out.set(bytes.subarray(s.pos, s.pos + s.size), w); w += s.size; }
-  return out.buffer;
-}
-
-function pickMime() {
-  const types = [
-    'video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4',
-    'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm',
-  ];
-  return types.find((t) => window.MediaRecorder?.isTypeSupported?.(t)) || '';
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  return Promise.resolve();
 }
 
 export default function ReelPlayer({ video }) {
-  const W = video.width || 720;
-  const H = video.height || 1280;
+  const formats = (video.scenes || []).every((s) => s.images) ? Object.keys(SIZES) : [video.aspect || '9:16'];
+  const [aspect, setAspect] = useState(video.aspect || '9:16');
+  const [W, H] = SIZES[aspect] || [video.width || 720, video.height || 1280];
+  // Old reels (before music existed) stay voice-only unless the user picks a mood.
+  const [mood, setMood] = useState(resolveMood(video.music ?? 'none'));
   const wrapRef = useRef(null);
   const canvasRef = useRef(null);
   const tlRef = useRef(null);
-  const runRef = useRef(null); // {src, raf, start, recorder}
-  const [phase, setPhase] = useState('idle'); // idle | loading | ready | playing | recording | error
+  const voicesRef = useRef(null);
+  const imagesRef = useRef({});   // aspect -> [Image|null]
+  const musicRef = useRef({});    // mood -> Float32Array
+  const runRef = useRef(null);
+  const lastBlobRef = useRef(null);
+  const [phase, setPhase] = useState('idle'); // idle | loading | ready | playing | exporting | recording | error
   const [progress, setProgress] = useState('');
-  const [recPct, setRecPct] = useState(0);
+  const [pct, setPct] = useState(0);
+  const [cloud, setCloud] = useState({ enabled: false });
+  const [saved, setSaved] = useState(null); // {state: 'saving'|'done'|'error', url, error}
+  const [copied, setCopied] = useState(false);
 
-  const paintPoster = useCallback((t = 0) => {
+  useEffect(() => { getCloudConfig().then(setCloud); }, []);
+
+  const paint = useCallback((t = 0) => {
     const c = canvasRef.current;
     if (c && tlRef.current) drawFrame(c.getContext('2d'), tlRef.current, t, W, H, video.title);
   }, [W, H, video.title]);
 
-  const loadingRef = useRef(false);
-  const load = useCallback(async () => {
-    if (tlRef.current || loadingRef.current) return;
-    loadingRef.current = true;
-    setPhase('loading');
+  /** Images of a format (cached), one at a time: the image service limits parallel requests. */
+  const loadImages = useCallback(async (fmt, report) => {
+    if (imagesRef.current[fmt]) return imagesRef.current[fmt];
+    const imgs = [];
+    for (const s of video.scenes || []) {
+      imgs.push(await loadImage(s.images?.[fmt] || (fmt === (video.aspect || '9:16') ? s.image : null)));
+      report?.(imgs.length);
+    }
+    imagesRef.current[fmt] = imgs;
+    return imgs;
+  }, [video]);
+
+  const build = useCallback(async (fmt, moodName) => {
     const ctx = audioCtx();
     const scenes = video.scenes || [];
-    let doneImg = 0;
-    let doneVoice = 0;
-    const report = () => setProgress(`Tsawer ${doneImg}/${scenes.length} · Sout ${doneVoice}/${scenes.length}`);
-    report();
-    const voices = Promise.all(scenes.map((s) => loadVoice(ctx, s.narration, video.voice || 'male')
-      .then((b) => { doneVoice++; report(); return b; })));
-    const imgs = [];
-    for (const s of scenes) { // one at a time: the free image service limits parallel requests
-      imgs.push(await loadImage(s.image));
-      doneImg++;
-      report();
-    }
-    const buffers = await voices;
-    loadingRef.current = false;
-    if (!imgs.some(Boolean)) {
-      setPhase('error');
-      setProgress("Ma 9dertch njib tsawer. 3awed jarreb mn b3d chwiya.");
-      return;
-    }
+    const voices = voicesRef.current;
+    const imgs = imagesRef.current[fmt];
     let t = 0;
     const segs = scenes.map((s, i) => {
-      const voiceDur = buffers[i]?.duration || Math.max(2, s.narration.length / 14);
-      const dur = Math.max(MIN_SCENE, voiceDur + TAIL + (i === 0 && video.title ? 0.4 : 0));
+      const v = voices[i] || {};
+      const voiceDur = v.buffer?.duration || Math.max(2, s.narration.length / 14);
       const lead = i === 0 && video.title ? 0.4 : 0;
-      const seg = { start: t, dur, img: imgs[i], audio: buffers[i], lead,
-                    chunks: captionChunks(s.narration, voiceDur).map((c) => ({ ...c, start: c.start + lead, end: c.end + lead })) };
+      const dur = Math.max(MIN_SCENE, voiceDur + TAIL + lead);
+      const chunks = v.words?.length ? captionsFromWords(v.words, lead) : captionsByLength(s.narration, voiceDur, lead);
+      const seg = { start: t, dur, img: imgs[i], audio: v.buffer, lead, chunks };
       t += dur;
       return seg;
     });
     const total = t + 0.2;
     const sr = ctx.sampleRate;
-    const track = ctx.createBuffer(1, Math.ceil(total * sr), sr);
-    const out = track.getChannelData(0);
-    segs.forEach((seg) => {
-      if (!seg.audio) return;
-      const off = Math.round((seg.start + seg.lead) * sr);
-      const ch = seg.audio.getChannelData(0);
-      out.set(ch.subarray(0, Math.max(0, Math.min(ch.length, out.length - off))), off);
+    let music = null;
+    if (moodName !== 'none') {
+      const cached = musicRef.current[moodName];
+      music = cached && cached.length >= Math.ceil(total * sr) ? cached : await renderMusic(moodName, total, sr);
+      if (music) musicRef.current[moodName] = music;
+    }
+    const data = mixTrack({
+      voices: segs.map((s) => ({ data: s.audio?.getChannelData(0), start: s.start + s.lead })),
+      music, total, sampleRate: sr,
     });
-    tlRef.current = { segs, total, track };
+    const track = ctx.createBuffer(1, data.length, sr);
+    track.copyToChannel(data, 0);
+    tlRef.current = { segs, total, track, data, sampleRate: sr, transition: video.transition || 'fade' };
+  }, [video]);
+
+  const loadingRef = useRef(false);
+  const load = useCallback(async (fmt = aspect, moodName = mood) => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
+    setPhase('loading');
+    const ctx = audioCtx();
+    const scenes = video.scenes || [];
+    let doneImg = 0;
+    let doneVoice = voicesRef.current ? scenes.length : 0;
+    const report = () => setProgress(`Tsawer ${doneImg}/${scenes.length} · Sout ${doneVoice}/${scenes.length}`);
+    report();
+    const voices = voicesRef.current || Promise.all(scenes.map((s) => loadVoice(ctx, s.narration, video.voice || 'male')
+      .then((v) => { doneVoice++; report(); return v; })));
+    const imgs = await loadImages(fmt, (n) => { doneImg = n; report(); });
+    voicesRef.current = await voices;
+    if (!imgs.some(Boolean)) {
+      loadingRef.current = false;
+      delete imagesRef.current[fmt];
+      setPhase('error');
+      setProgress("Ma 9dertch njib tsawer. 3awed jarreb mn b3d chwiya.");
+      return;
+    }
+    setProgress(moodName !== 'none' ? 'Musique…' : '');
+    await build(fmt, moodName);
+    loadingRef.current = false;
     setPhase('ready');
     setProgress('');
-    requestAnimationFrame(() => paintPoster(0.6));
-  }, [video, paintPoster]);
+    requestAnimationFrame(() => paint(0.6));
+  }, [aspect, mood, video, loadImages, build, paint]);
 
   // Load once, when the player scrolls into view (not for every old message in the history).
   const loadRef = useRef(load);
@@ -502,6 +378,8 @@ export default function ReelPlayer({ video }) {
     return () => io.disconnect();
   }, []);
 
+  useEffect(() => { if (tlRef.current && phase === 'ready') paint(0.6); }, [W, H]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const stop = useCallback(() => {
     const r = runRef.current;
     if (!r) return;
@@ -516,6 +394,30 @@ export default function ReelPlayer({ video }) {
     stop();
   }, [stop]);
 
+  const changeFormat = async (fmt) => {
+    if (fmt === aspect || !['ready', 'error'].includes(phase)) return;
+    stop();
+    setAspect(fmt);
+    setSaved(null);
+    lastBlobRef.current = null;
+    await load(fmt, mood);
+  };
+
+  const changeMood = async (m) => {
+    if (m === mood || phase !== 'ready') return;
+    stop();
+    setMood(m);
+    setSaved(null);
+    lastBlobRef.current = null;
+    setPhase('loading');
+    setProgress(m !== 'none' ? 'Musique…' : '');
+    await build(aspect, m);
+    setPhase('ready');
+    setProgress('');
+    requestAnimationFrame(() => paint(0.6));
+  };
+
+  /** Plays the reel; with `record`, also records it in real time (fallback export). */
   const run = useCallback(async ({ record = false } = {}) => {
     const tl = tlRef.current;
     if (!tl) return;
@@ -528,19 +430,17 @@ export default function ReelPlayer({ video }) {
     src.connect(ctx.destination);
     let recorder = null;
     let chunks = [];
-    let mime = '';
     if (record) {
       const dest = ctx.createMediaStreamDestination();
       src.connect(dest);
       const stream = canvasRef.current.captureStream(30);
       dest.stream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
-      mime = pickMime();
+      const mime = pickRecorderMime();
       recorder = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 5_000_000 });
       recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
       recorder.onstop = async () => {
         const type = recorder.mimeType || mime || 'video/webm';
         const ext = type.includes('mp4') ? 'mp4' : 'webm';
-        const name = `${(video.title || 'vasco-video').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'vasco-video'}.${ext}`;
         let blob = new Blob(chunks, { type });
         chunks = [];
         if (ext === 'mp4') {
@@ -549,22 +449,10 @@ export default function ReelPlayer({ video }) {
           try { flat = flattenMp4(data); } catch (_) { flat = null; }
           blob = new Blob([flat || fixMp4Duration(data, tl.total)], { type: 'video/mp4' });
         }
-        const file = new File([blob], name, { type });
-        const touch = window.matchMedia?.('(pointer: coarse)').matches;
-        if (touch && navigator.canShare?.({ files: [file] })) {
-          try { await navigator.share({ files: [file], title: video.title || 'Vasco' }); } catch (_) { /* cancelled */ }
-        } else {
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = name;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 60_000);
-        }
+        lastBlobRef.current = ext === 'mp4' ? blob : null;
+        await deliverFile(blob, reelFileName(video.title, ext), video.title);
         setPhase('ready');
-        setRecPct(0);
+        setPct(0);
       };
       recorder.start(1000);
     }
@@ -577,7 +465,7 @@ export default function ReelPlayer({ video }) {
     const tick = () => {
       const t = Math.max(0, ctx.currentTime - start);
       drawFrame(c2d, tl, Math.min(t, tl.total - 0.01), W, H, video.title);
-      if (record) setRecPct(Math.min(99, Math.round((t / tl.total) * 100)));
+      if (record) setPct(Math.min(99, Math.round((t / tl.total) * 100)));
       if (t >= tl.total) {
         runRef.current = null;
         if (recorder) setTimeout(() => recorder.state !== 'inactive' && recorder.stop(), 150);
@@ -589,9 +477,60 @@ export default function ReelPlayer({ video }) {
     r.raf = requestAnimationFrame(tick);
   }, [stop, W, H, video.title]);
 
+  /** MP4 export: WebCodecs (fast, offline) when available, otherwise real-time recording. */
+  const exportMp4 = async () => {
+    const tl = tlRef.current;
+    if (!tl) return;
+    stop();
+    setSaved(null);
+    if (!(await webCodecsSupported(W, H, tl.sampleRate))) return run({ record: true });
+    setPhase('exporting');
+    setPct(0);
+    try {
+      const blob = await exportWithWebCodecs({
+        width: W, height: H, duration: tl.total, audio: tl.data, sampleRate: tl.sampleRate,
+        drawAt: (c, t) => drawFrame(c, tl, t, W, H, video.title),
+        onProgress: (p) => setPct(Math.round(p * 100)),
+      });
+      lastBlobRef.current = blob;
+      await deliverFile(blob, reelFileName(video.title), video.title);
+      setPhase('ready');
+      setPct(0);
+      paint(0.6);
+    } catch (_) {
+      run({ record: true }); // the encoder refused this video: record it while it plays instead
+    }
+  };
+
+  /** Keeps the exported MP4 in the account's cloud storage (uploaded straight to the bucket). */
+  const saveOnline = async () => {
+    const blob = lastBlobRef.current;
+    if (!blob) return;
+    setSaved({ state: 'saving' });
+    try {
+      const slotRes = await apiFetch('/api/videos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: video.title || 'Vidéo Vasco', size_bytes: blob.size,
+                               duration_s: tlRef.current?.total || 0, aspect }),
+      });
+      const slot = await slotRes.json();
+      if (!slotRes.ok) throw new Error(slot.detail || 'Envoi refusé.');
+      const put = await fetch(slot.upload_url, { method: 'PUT', headers: slot.headers, body: blob });
+      if (!put.ok) throw new Error("Le stockage a refusé l'envoi.");
+      const doneRes = await apiFetch(`/api/videos/${slot.id}/complete`, { method: 'POST' });
+      const done = await doneRes.json();
+      if (!doneRes.ok) throw new Error(done.detail || 'Envoi incomplet.');
+      setSaved({ state: 'done', url: done.url });
+    } catch (e) {
+      setSaved({ state: 'error', error: e.message || "Échec de l'envoi." });
+    }
+  };
+
   const portrait = H > W;
-  const canRecord = typeof window !== 'undefined' && !!window.MediaRecorder
-    && !!HTMLCanvasElement.prototype.captureStream;
+  const canExport = typeof window !== 'undefined'
+    && (('VideoEncoder' in window) || (!!window.MediaRecorder && !!HTMLCanvasElement.prototype.captureStream));
+  const busy = ['loading', 'exporting', 'recording'].includes(phase);
 
   return (
     <div ref={wrapRef} className={`reel ${portrait ? 'reel-portrait' : 'reel-landscape'}`}>
@@ -609,10 +548,10 @@ export default function ReelPlayer({ video }) {
             <Play size={34} fill="currentColor" />
           </button>
         )}
-        {phase === 'recording' && (
-          <div className="reel-rec">● REC {recPct}% · khlli had l-page m7loula</div>
-        )}
+        {phase === 'recording' && <div className="reel-rec">● REC {pct}% · khlli had l-page m7loula</div>}
+        {phase === 'exporting' && <div className="reel-rec">Encodage MP4… {pct}%</div>}
       </div>
+
       <div className="reel-bar">
         {phase === 'playing' ? (
           <button type="button" onClick={() => { stop(); setPhase('ready'); }}><Pause size={15} /> Pause</button>
@@ -621,17 +560,48 @@ export default function ReelPlayer({ video }) {
             {tlRef.current ? <RotateCcw size={15} /> : <Play size={15} />} Lecture
           </button>
         )}
-        {canRecord && (
-          <button type="button" className="reel-primary" disabled={phase !== 'ready'} onClick={() => run({ record: true })}>
-            {phase === 'recording' ? <Loader2 size={15} className="reel-spin" /> : <Download size={15} />}
-            {phase === 'recording' ? `Kansajjel… ${recPct}%` : 'Télécharger'}
+        {canExport && (
+          <button type="button" className="reel-primary" disabled={phase !== 'ready'} onClick={exportMp4}>
+            {phase === 'exporting' || phase === 'recording' ? <Loader2 size={15} className="reel-spin" /> : <Download size={15} />}
+            {phase === 'exporting' || phase === 'recording' ? `${pct}%` : 'Télécharger'}
           </button>
         )}
         {phase === 'error' && (
-          <button type="button" onClick={() => load()}>
-            <RotateCcw size={15} /> 3awed
+          <button type="button" onClick={() => load()}><RotateCcw size={15} /> 3awed</button>
+        )}
+      </div>
+
+      <div className="reel-options">
+        {formats.length > 1 && (
+          <div className="reel-formats" role="group" aria-label="Format">
+            {formats.map((f) => (
+              <button key={f} type="button" className={f === aspect ? 'is-active' : ''} disabled={busy}
+                      onClick={() => changeFormat(f)}>{f}</button>
+            ))}
+          </div>
+        )}
+        <label className="reel-music" title="Musique de fond (générée, libre de droits)">
+          <Music2 size={14} />
+          <select value={mood} disabled={phase !== 'ready'} onChange={(e) => changeMood(e.target.value)}>
+            {Object.entries(MOOD_LABELS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+          </select>
+        </label>
+        {cloud.enabled && lastBlobRef.current && phase === 'ready' && saved?.state !== 'done' && (
+          <button type="button" className="reel-cloud" disabled={saved?.state === 'saving'} onClick={saveOnline}>
+            {saved?.state === 'saving' ? <Loader2 size={14} className="reel-spin" /> : <Cloud size={14} />}
+            Enregistrer en ligne
           </button>
         )}
+        {saved?.state === 'done' && (
+          <button type="button" className="reel-cloud" onClick={() => {
+            navigator.clipboard?.writeText(saved.url);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          }}>
+            {copied ? <Check size={14} /> : <Copy size={14} />} {copied ? 'Lien copié' : 'Copier le lien'}
+          </button>
+        )}
+        {saved?.state === 'error' && <span className="reel-error">{saved.error}</span>}
       </div>
     </div>
   );

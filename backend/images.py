@@ -35,32 +35,57 @@ def _key() -> str:
     return os.getenv("POLLINATIONS_API_KEY", "").strip()
 
 
-def sign(prompt: str, width: int, height: int, seed: int) -> str:
+# Free (non paid-only) Pollinations model that accepts reference images: keeps a character identical across
+# the scenes of a video when given its reference sheet.
+REFERENCE_MODEL = os.getenv("POLLINATIONS_REFERENCE_MODEL", "klein")
+ALLOWED_MODELS = {MODEL, REFERENCE_MODEL}
+
+
+def sign(prompt: str, width: int, height: int, seed: int, ref: str = "", model: str = "") -> str:
     secret = hashlib.sha256((_key() or "vasco-anonymous").encode() + b"/vasco-image").digest()
-    msg = f"{prompt}|{width}|{height}|{seed}".encode()
-    return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:32]
+    msg = f"{prompt}|{width}|{height}|{seed}" + (f"|{model}|{ref}" if ref or model else "")
+    return hmac.new(secret, msg.encode(), hashlib.sha256).hexdigest()[:32]
 
 
-def verify(prompt: str, width: int, height: int, seed: int, sig: str) -> bool:
-    return hmac.compare_digest(sign(prompt, width, height, seed), sig or "")
+def verify(prompt: str, width: int, height: int, seed: int, sig: str, ref: str = "", model: str = "") -> bool:
+    return hmac.compare_digest(sign(prompt, width, height, seed, ref, model), sig or "")
 
 
-def image_url(prompt: str, width: int, height: int, seed: int) -> str:
+def image_url(prompt: str, width: int, height: int, seed: int, ref: str = "", model: str = "") -> str:
+    """Signed /api/image link. `ref` is another signed /api/image link used as reference image."""
     prompt = prompt.strip()[:1000]
-    q = urllib.parse.urlencode({"p": prompt, "w": width, "h": height, "s": seed,
-                                "sig": sign(prompt, width, height, seed)})
-    return f"/api/image?{q}"
+    params = {"p": prompt, "w": width, "h": height, "s": seed}
+    if model:
+        params["m"] = model
+    if ref:
+        params["r"] = ref
+    params["sig"] = sign(prompt, width, height, seed, ref, model)
+    return f"/api/image?{urllib.parse.urlencode(params)}"
 
 
-async def fetch_image(prompt: str, width: int, height: int, seed: int) -> Tuple[bytes, str]:
+def public_base_url() -> str:
+    """Where Pollinations can fetch our reference images from; empty for a local install (not reachable)."""
+    app_url = (os.getenv("APP_URL", "") or "").strip().rstrip("/")
+    if not app_url or app_url.startswith(("http://localhost", "http://127.0.0.1")):
+        return ""
+    return app_url
+
+
+async def fetch_image(prompt: str, width: int, height: int, seed: int, ref: str = "",
+                      model: str = "") -> Tuple[bytes, str]:
     quoted = urllib.parse.quote(prompt)
     key = _key()
     async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
         if key:
+            params = {"model": model if model in ALLOWED_MODELS else MODEL,
+                      "width": width, "height": height, "seed": seed, "nologo": "true"}
+            base = public_base_url()
+            if ref and base and ref.startswith("/api/image?"):
+                params["image"] = base + ref  # the reference sheet, served by this same proxy
             try:
                 r = await client.get(
                     f"https://gen.pollinations.ai/image/{quoted}",
-                    params={"model": MODEL, "width": width, "height": height, "seed": seed, "nologo": "true"},
+                    params=params,
                     headers={"Authorization": f"Bearer {key}"},
                 )
                 if r.status_code == 200 and r.headers.get("content-type", "").startswith("image/"):

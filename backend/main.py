@@ -27,7 +27,7 @@ from backend.web_search import (
     format_search_results_for_prompt,
     should_run_live_search,
 )
-from backend.darija import synthesize_speech_mp3, detect_conversation_language
+from backend.darija import synthesize_speech_mp3, synthesize_speech_timed, detect_conversation_language
 from backend.voice import VoiceError, server_stt_available, transcribe_audio, voice_reply
 from backend.live import handle_live, live_available, create_live_token, run_live_tool
 from backend.images import ImageError, fetch_image, verify as verify_image
@@ -52,7 +52,7 @@ from backend.auth import (
 from backend import security
 from backend.security import RateLimited
 from backend.agent import runs as agent_runs
-from backend import maintenance, migrations
+from backend import maintenance, migrations, storage, videos
 from backend.observability import RequestLogMiddleware, setup_logging
 
 setup_logging()
@@ -293,6 +293,7 @@ class AgentRequest(BaseModel):
 class TTSRequest(BaseModel):
     text: str
     voice: str = "male"
+    timed: bool = False  # JSON with the audio (base64) and each word's start/end, for synced captions
 
 
 class VoiceReplyRequest(BaseModel):
@@ -739,7 +740,8 @@ def api_profile_activity(user: Dict[str, Any] = Depends(require_user)):
 @app.post("/api/profile/delete")
 def api_profile_delete(req: DeleteAccountRequest, request: Request, response: Response,
                        user: Dict[str, Any] = Depends(SENSITIVE_LIMIT)):
-    _profile_call(profiles.delete_account, user["id"], req.password, req.confirm)
+    _profile_call(profiles.delete_account, user["id"], req.password, req.confirm,
+                  videos.delete_all_for_user)  # the stored video files go too, not only the rows
     clear_session_cookie(response, request)
     return {"status": "deleted"}
 
@@ -851,22 +853,29 @@ async def tts_endpoint(req: TTSRequest, user: Dict[str, Any] = Depends(TTS_LIMIT
     if len(req.text) > MAX_TTS_CHARS:
         raise HTTPException(status_code=400, detail=f"Texte trop long pour la synthèse vocale ({MAX_TTS_CHARS} caractères max).")
     try:
-        audio_bytes, _ = await synthesize_speech_mp3(text=req.text, gender=req.voice)
+        if req.timed:
+            audio_bytes, lang, words = await synthesize_speech_timed(text=req.text, gender=req.voice)
+        else:
+            audio_bytes, _ = await synthesize_speech_mp3(text=req.text, gender=req.voice)
     except Exception as e:
         print(f"[Vasco] TTS: {security.redact(e)}")
         raise HTTPException(status_code=502, detail="Synthèse vocale indisponible pour le moment.")
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Texte vide pour la synthèse vocale.")
+    if req.timed:
+        return {"audio": base64.b64encode(audio_bytes).decode("ascii"), "mime": "audio/mpeg", "lang": lang,
+                "words": words}
     return Response(content=audio_bytes, media_type="audio/mpeg")
 
 
 @app.get("/api/image", dependencies=[Depends(ip_rate_limit("image", 400, 600))])
-async def image_proxy(p: str, w: int = 1024, h: int = 1024, s: int = 0, sig: str = ""):
-    """AI image for generate_image / create_video. URLs are signed by the server (see backend/images.py)."""
-    if not verify_image(p, w, h, s, sig):
+async def image_proxy(p: str, w: int = 1024, h: int = 1024, s: int = 0, sig: str = "", r: str = "", m: str = ""):
+    """AI image for generate_image / create_video. URLs are signed by the server (see backend/images.py);
+    `r` (a reference image, itself a signed link) and `m` (model) are covered by the signature."""
+    if not verify_image(p, w, h, s, sig, r, m):
         raise HTTPException(status_code=403, detail="Lien d'image invalide.")
     try:
-        data, ctype = await fetch_image(p, max(256, min(w, 1536)), max(256, min(h, 1536)), s)
+        data, ctype = await fetch_image(p, max(256, min(w, 1536)), max(256, min(h, 1536)), s, ref=r, model=m)
     except ImageError as e:
         raise HTTPException(status_code=e.status, detail=security.redact(e))
     except httpx.HTTPError as e:
@@ -1057,6 +1066,59 @@ async def chat_endpoint(req: ChatRequest, user: Dict[str, Any] = Depends(AI_LIMI
 async def agent_tools():
     """Lists the agent's tools and whether each one is enabled on this server."""
     return {"tools": tools_catalog(), "code_execution": code_execution_enabled()}
+
+
+# ----------------------------- Videos in cloud storage -----------------------------
+VIDEO_ID_RE = re.compile(r"^[a-f0-9]{16}$")
+
+
+class VideoUploadRequest(BaseModel):
+    title: str = ""
+    size_bytes: int
+    duration_s: float = 0
+    aspect: str = "9:16"
+
+
+def _video_call(fn, *args):
+    try:
+        return fn(*args)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except httpx.HTTPError as e:
+        print(f"[Vasco] storage: {security.redact(e)}")
+        raise HTTPException(status_code=502, detail="Stockage cloud injoignable. Réessayez.")
+
+
+@app.get("/api/videos/config")
+def videos_config():
+    return {"enabled": storage.enabled(), "max_mb": storage.MAX_VIDEO_MB}
+
+
+@app.post("/api/videos")
+def videos_start_upload(req: VideoUploadRequest, user: Dict[str, Any] = Depends(UPLOAD_LIMIT)):
+    """Reserves a video; the browser then PUTs the MP4 straight to the bucket (never through this server)."""
+    return _video_call(videos.start_upload, user["id"], req.title, req.size_bytes, req.duration_s, req.aspect)
+
+
+@app.post("/api/videos/{video_id}/complete")
+def videos_complete(video_id: str, user: Dict[str, Any] = Depends(require_user)):
+    if not VIDEO_ID_RE.match(video_id):
+        raise HTTPException(status_code=404, detail="Vidéo introuvable.")
+    return _video_call(videos.complete_upload, user["id"], video_id)
+
+
+@app.get("/api/videos")
+def videos_list(user: Dict[str, Any] = Depends(require_user)):
+    return {"enabled": storage.enabled(), "videos": _video_call(videos.list_videos, user["id"])}
+
+
+@app.delete("/api/videos/{video_id}")
+def videos_delete(video_id: str, user: Dict[str, Any] = Depends(require_user)):
+    if not VIDEO_ID_RE.match(video_id) or not _video_call(videos.delete_video, user["id"], video_id):
+        raise HTTPException(status_code=404, detail="Vidéo introuvable.")
+    return {"status": "ok"}
 
 
 RUN_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")

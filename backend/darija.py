@@ -277,12 +277,49 @@ async def arabizi_to_arabic(text: str) -> str:
     return " ".join(ARABIZI_TO_ARABIC_MAP.get(t.lower().strip(".,!?"), t) for t in tokens)
 
 
-async def _tts_chunk(text: str, voice: str, rate: str) -> bytes:
+MP3_BYTES_PER_SECOND = 48_000 / 8  # edge-tts default output: audio-24khz-48kbitrate-mono-mp3
+
+
+async def _tts_chunk(text: str, voice: str, rate: str, words: bool = False) -> Tuple[bytes, List[Dict[str, Any]]]:
+    """MP3 of `text`, and (when `words`) each spoken word with its start/end in seconds."""
     audio = bytearray()
-    async for chunk in edge_tts.Communicate(text, voice, rate=rate).stream():
+    timings: List[Dict[str, Any]] = []
+    kwargs = {"boundary": "WordBoundary"} if words else {}
+    async for chunk in edge_tts.Communicate(text, voice, rate=rate, **kwargs).stream():
         if chunk.get("type") == "audio" and chunk.get("data"):
             audio.extend(chunk["data"])
-    return bytes(audio)
+        elif chunk.get("type") == "WordBoundary":
+            start = chunk.get("offset", 0) / 1e7  # 100-ns units
+            timings.append({"w": chunk.get("text", ""), "start": round(start, 3),
+                            "end": round(start + chunk.get("duration", 0) / 1e7, 3)})
+    return bytes(audio), timings
+
+
+async def _synthesize(text: str, gender: str, words: bool) -> Tuple[bytes, str, List[Dict[str, Any]]]:
+    voices = VOICES.get(gender, VOICES["male"])
+    clean = clean_text_for_speech(text)
+    if not clean:
+        return b"", "fr-FR", []
+
+    if not _ARABIC.search(clean) and detect_darija(clean)["is_darija"]:
+        clean = await arabizi_to_arabic(clean)
+
+    segments = [(lang, chunk) for lang, chunk in split_by_voice(clean) if chunk.strip()]
+    if not segments:
+        return b"", "fr-FR", []
+    main_lang = max(segments, key=lambda s: len(s[1]))[0]
+
+    # Each voice returns the same MP3 format (24 kHz mono), so the parts can be joined directly;
+    # word times of each part are shifted by the length of the parts before it.
+    parts = await asyncio.gather(*[
+        _tts_chunk(chunk, voices[lang], "+4%" if lang == "ar" else "+6%", words) for lang, chunk in segments
+    ])
+    timings: List[Dict[str, Any]] = []
+    offset = 0.0
+    for audio, part_words in parts:
+        timings += [{**w, "start": round(w["start"] + offset, 3), "end": round(w["end"] + offset, 3)} for w in part_words]
+        offset += len(audio) / MP3_BYTES_PER_SECOND
+    return b"".join(a for a, _ in parts), LANG_CODES[main_lang], timings
 
 
 async def synthesize_speech_mp3(text: str, gender: str = "male") -> Tuple[bytes, str]:
@@ -291,21 +328,10 @@ async def synthesize_speech_mp3(text: str, gender: str = "male") -> Tuple[bytes,
     Darija and Arabic, French voice for French parts, English voice for English.
     Returns (mp3_bytes, main_lang_code).
     """
-    voices = VOICES.get(gender, VOICES["male"])
-    clean = clean_text_for_speech(text)
-    if not clean:
-        return b"", "fr-FR"
+    audio, lang, _ = await _synthesize(text, gender, words=False)
+    return audio, lang
 
-    if not _ARABIC.search(clean) and detect_darija(clean)["is_darija"]:
-        clean = await arabizi_to_arabic(clean)
 
-    segments = [(lang, chunk) for lang, chunk in split_by_voice(clean) if chunk.strip()]
-    if not segments:
-        return b"", "fr-FR"
-    main_lang = max(segments, key=lambda s: len(s[1]))[0]
-
-    # Each voice returns the same MP3 format (24 kHz mono), so the parts can be joined directly.
-    parts = await asyncio.gather(*[
-        _tts_chunk(chunk, voices[lang], "+4%" if lang == "ar" else "+6%") for lang, chunk in segments
-    ])
-    return b"".join(parts), LANG_CODES[main_lang]
+async def synthesize_speech_timed(text: str, gender: str = "male") -> Tuple[bytes, str, List[Dict[str, Any]]]:
+    """Same speech, plus the time of every spoken word (for captions in sync with the voice)."""
+    return await _synthesize(text, gender, words=True)

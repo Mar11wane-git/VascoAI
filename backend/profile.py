@@ -297,7 +297,9 @@ def record_usage(user_id: str, messages: int = 0, tool_calls: int = 0, voice_tur
         pass
 
 
-def delete_account(user_id: str, password: str, confirm: str) -> None:
+def delete_account(user_id: str, password: str, confirm: str, before_delete=None) -> None:
+    """Deletes the account (rows cascade). `before_delete(user_id)` runs once the request is confirmed,
+    e.g. to remove the user's files from cloud storage."""
     row = get_user_row(user_id)
     if not row:
         return
@@ -306,4 +308,6 @@ def delete_account(user_id: str, password: str, confirm: str) -> None:
             raise ValueError("Mot de passe incorrect.")
     elif (confirm or "").strip().upper() != "SUPPRIMER":
         raise ValueError("Tapez SUPPRIMER pour confirmer.")
+    if before_delete:
+        before_delete(user_id)
     db.execute("DELETE FROM users WHERE id=%s", (user_id,))

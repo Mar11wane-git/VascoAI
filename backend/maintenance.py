@@ -9,7 +9,7 @@ import logging
 import time
 from typing import Dict
 
-from backend import db, security
+from backend import db, security, videos
 from backend.auth import SESSION_MAX_IDLE_DAYS
 from backend.observability import log_event
 
@@ -31,6 +31,7 @@ def run() -> Dict[str, int]:
             "DELETE FROM agent_runs WHERE started_at < NOW() - INTERVAL %s DAY", (RUNS_RETENTION_DAYS,)),
         "activity_purged": db.execute(
             "DELETE FROM user_activity WHERE created_at < NOW() - INTERVAL %s DAY", (ACTIVITY_RETENTION_DAYS,)),
+        "video_uploads_abandoned": videos.purge_abandoned(),
     }
     log_event("db_maintenance", **done)
     return done

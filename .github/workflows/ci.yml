@@ -23,13 +23,18 @@ jobs:
       MYSQL_USER: root
       MYSQL_PASSWORD: ci-root-password
       VASCO_TEST_DB: vasco_test
+      S3_TEST_ENDPOINT: http://127.0.0.1:54330  # local S3 emulator for the video storage tests
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt pytest
+      - run: pip install -r requirements.txt pytest "moto[server]"
+      - name: Start the S3 emulator
+        run: |
+          moto_server -H 127.0.0.1 -p 54330 > moto.log 2>&1 &
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:54330 && break; sleep 1; done
       - run: python -m pytest tests -q
 
   # Same suite on PostgreSQL (production runs on Neon PostgreSQL).

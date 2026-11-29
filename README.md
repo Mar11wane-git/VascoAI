@@ -152,6 +152,33 @@ l'utilisateur sur tous ses appareils. Le navigateur garde aussi une copie locale
   le forcer), relaie aussi le WebSocket du mode vocal, et arrête le backend qu'il a lancé ; `.gitattributes`
   fixe les fins de ligne. Tests du frontend : `cd react-app; npm test`.
 
+## 🎬 Vidéos IA (reels)
+
+L'outil `create_video` écrit le script ; le navigateur monte la vidéo (gratuit) :
+
+- **Personnage identique d'une scène à l'autre** : une fiche du personnage est générée d'abord, puis chaque
+  scène est dessinée à partir d'elle par un modèle qui accepte une image de référence (`klein`, non payant
+  chez Pollinations), avec la même graine pour toutes les scènes. Nécessite `POLLINATIONS_API_KEY` et une
+  adresse publique (`APP_URL`) : en local, les scènes suivent seulement la description.
+- **Formats 9:16, 16:9 et 1:1** : boutons sous la vidéo (les images du format choisi sont créées à la demande).
+- **Transitions** : fondu, glissement, zoom, volet, passage au noir (variées par défaut).
+- **Musique de fond** générée dans le navigateur (Web Audio, donc libre de droits) : calme, entraînante,
+  épique, mystère ou aucune ; baissée automatiquement pendant la voix, avec fondu au début et à la fin.
+- **Sous-titres synchronisés** : la voix (edge-tts) donne l'instant de chaque mot (`/api/tts` avec
+  `timed: true`) ; les mots s'affichent au moment où ils sont prononcés.
+- **Export MP4** : WebCodecs + `mp4-muxer` (H.264 + AAC, index en tête comme `ffmpeg -movflags +faststart`),
+  plus rapide que le temps réel ; sinon enregistrement pendant la lecture (MediaRecorder). FFmpeg n'est pas
+  utilisé : sur Vercel les envois sont limités à 4,5 Mo et le temps de calcul est court, et sa version
+  WebAssembly pèse ~30 Mo et encode plusieurs fois plus lentement que WebCodecs.
+- **Stockage cloud** (facultatif) : bouton « Enregistrer en ligne » quand un stockage compatible S3 est
+  configuré (Cloudflare R2 : 10 Go gratuits). Le fichier part directement du navigateur vers le bucket
+  (URL présignée, 15 min) ; liens de lecture présignés 24 h ; suppression avec le compte.
+  Variables : `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION` (`auto`
+  pour R2), `S3_PUBLIC_BASE_URL` (facultatif). Le bucket doit autoriser `PUT` et `GET` depuis l'origine de
+  l'application (règle CORS).
+- **Image vers vidéo (animation réelle)** : tous les modèles vidéo de Pollinations (Wan, Seedance, Kling,
+  Veo…) sont payants ; ils ne sont pas branchés pour ne pas dépenser de crédit sans accord.
+
 ## 🗄️ Base de données : migrations, pool, sauvegardes
 
 - **Migrations versionnées** (`backend/migrations.py`, table `schema_migrations`) : appliquées au démarrage,

@@ -92,6 +92,33 @@ MIGRATIONS: List[Migration] = [
         ],
         run=_backfill_profiles,
     ),
+    Migration(
+        4, "videos saved to cloud storage",
+        mysql=["""CREATE TABLE IF NOT EXISTS videos (
+            id           VARCHAR(32)  NOT NULL PRIMARY KEY,
+            user_id      VARCHAR(32)  NOT NULL,
+            object_key   VARCHAR(255) NOT NULL,
+            title        VARCHAR(200) NOT NULL DEFAULT '',
+            aspect       VARCHAR(8)   NOT NULL DEFAULT '9:16',
+            duration_s   INT          NOT NULL DEFAULT 0,
+            size_bytes   BIGINT       NOT NULL DEFAULT 0,
+            status       VARCHAR(16)  NOT NULL DEFAULT 'uploading',
+            created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT fk_videos_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""],
+        pg=["""CREATE TABLE IF NOT EXISTS videos (
+            id           VARCHAR(32)  NOT NULL PRIMARY KEY,
+            user_id      VARCHAR(32)  NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            object_key   VARCHAR(255) NOT NULL,
+            title        VARCHAR(200) NOT NULL DEFAULT '',
+            aspect       VARCHAR(8)   NOT NULL DEFAULT '9:16',
+            duration_s   INTEGER      NOT NULL DEFAULT 0,
+            size_bytes   BIGINT       NOT NULL DEFAULT 0,
+            status       VARCHAR(16)  NOT NULL DEFAULT 'uploading',
+            created_at   TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"""],
+        indexes=[Index("videos", "idx_videos_user", ["user_id", "created_at"])],
+    ),
 ]
 
 _TABLE_SQL = """CREATE TABLE IF NOT EXISTS schema_migrations (

@@ -97,3 +97,59 @@
   color: #fff;
   font-weight: 600;
 }
+
+/* Format, music and cloud options under the player */
+.reel-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.reel-formats {
+  display: inline-flex;
+  border: 1px solid rgba(127, 127, 160, 0.35);
+  border-radius: 9px;
+  overflow: hidden;
+}
+.reel-formats button {
+  padding: 5px 9px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.reel-formats button + button { border-left: 1px solid rgba(127, 127, 160, 0.35); }
+.reel-formats button.is-active { background: rgba(124, 92, 255, 0.3); font-weight: 600; }
+.reel-formats button:disabled { opacity: 0.5; cursor: default; }
+.reel-music {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid rgba(127, 127, 160, 0.35);
+  border-radius: 9px;
+}
+.reel-music select {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.reel-music select option { color: #111; }
+.reel-cloud {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(124, 92, 255, 0.5);
+  background: rgba(124, 92, 255, 0.12);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.reel-cloud:disabled { opacity: 0.6; cursor: default; }
+.reel-error { color: #f87171; }

@@ -29,7 +29,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 import httpx
 from bs4 import BeautifulSoup
 
-from backend.images import image_url
+from backend.images import REFERENCE_MODEL, image_url
 from backend.web_search import fetch_google_news_rss, fetch_wikipedia_fast
 
 # An honest bot User-Agent with a contact URL, as Wikimedia's robot policy requires
@@ -516,6 +516,8 @@ async def tool_generate_image(args: Dict[str, Any]) -> ToolOutput:
 
 VIDEO_SIZES = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (1024, 1024)}
 MAX_VIDEO_SCENES = 8
+VIDEO_TRANSITIONS = ("auto", "fade", "slide", "zoom", "wipe", "dip")
+VIDEO_MUSIC = ("auto", "none", "calm", "upbeat", "epic", "mystery")
 
 
 async def tool_create_video(args: Dict[str, Any]) -> ToolOutput:
@@ -544,20 +546,39 @@ async def tool_create_video(args: Dict[str, Any]) -> ToolOutput:
     width, height = VIDEO_SIZES[aspect]
     character = str(args.get("character") or "").strip()[:300]
     style = str(args.get("style") or "").strip()[:200] or "vibrant 3D animated movie style, cinematic lighting"
-    seed = random.randint(1, 10_000_000)  # one seed for the whole video keeps the look consistent
+    seed = random.randint(1, 10_000_000)  # one seed for every scene: same look and lighting throughout
     title = str(args.get("title") or "").strip()[:80]
+
+    # Character consistency: a reference sheet of the character is generated first, and every scene is drawn
+    # from it by a model that takes reference images (identical face, hair and clothes in every scene).
+    sheet = ""
+    model = ""
+    if character:
+        sheet = image_url(f"character reference sheet, full body, front view, plain light background, no text, "
+                          f"no letters, {character}, {style}", 720, 1280, seed, model=REFERENCE_MODEL)
+        model = REFERENCE_MODEL
+
+    def scene_images(prompt: str) -> Dict[str, str]:
+        full = ", ".join(x for x in (prompt, character, style, "highly detailed, no text") if x)
+        # One link per format: the player can switch 9:16 / 16:9 / 1:1 (each image is made only when shown).
+        return {a: image_url(full, w, h, seed, ref=sheet, model=model) for a, (w, h) in VIDEO_SIZES.items()}
+
+    transition = args.get("transition") if args.get("transition") in VIDEO_TRANSITIONS else "auto"
+    music = args.get("music") if args.get("music") in VIDEO_MUSIC else "auto"
     video = {
         "title": title,
         "aspect": aspect,
         "width": width,
         "height": height,
         "voice": args.get("voice") if args.get("voice") in ("male", "female") else "male",
-        "scenes": [
-            {"narration": n, "image": image_url(", ".join(x for x in (p, character, style, "highly detailed") if x),
-                                                width, height, seed + i)}
-            for i, (n, p) in enumerate(scenes)
-        ],
+        "transition": transition,
+        "music": music,
+        "character_sheet": sheet,
+        "scenes": [],
     }
+    for n, p in scenes:
+        images = scene_images(p)
+        video["scenes"].append({"narration": n, "image": images[aspect], "images": images})
     return ToolOutput(
         content=(
             f"The video \"{title or 'sans titre'}\" ({len(scenes)} scenes, {aspect}) is now shown to the user in a "
@@ -757,6 +778,11 @@ TOOLS: Dict[str, ToolSpec] = {
                 "style": {"type": "string", "description": "English visual style, e.g. '3D Pixar cartoon, vibrant colors'."},
                 "aspect": {"type": "string", "enum": ["9:16", "16:9", "1:1"], "description": "9:16 (default) for Instagram/TikTok, 16:9 for YouTube."},
                 "voice": {"type": "string", "enum": ["male", "female"], "description": "Narrator voice."},
+                "transition": {"type": "string", "enum": list(VIDEO_TRANSITIONS),
+                               "description": "Transition between scenes; 'auto' (default) varies them."},
+                "music": {"type": "string", "enum": list(VIDEO_MUSIC),
+                          "description": "Background music mood (royalty-free, generated); 'auto' picks one from the "
+                                         "story, 'none' for voice only."},
             },
             "required": ["scenes"],
         },
