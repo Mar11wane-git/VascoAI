@@ -11,6 +11,7 @@ import AgentMessage from './components/AgentMessage.jsx';
 import VascoLogo from './components/VascoLogo.jsx';
 const ProfilePage = lazy(() => import('./components/profile/ProfilePage.jsx'));
 import { apiFetch, streamAgent } from './lib/api.js';
+import { CODE_ACTION_NONCE, withPreviewCsp } from './lib/markdown.js';
 import { deleteRemote, fetchRemote, loadSynced, mergeConversations, pushChanged, saveSynced } from './lib/convSync.js';
 import { toolIcon } from './lib/icons.js';
 
@@ -34,7 +35,7 @@ function applyAgentEvent(msg, ev) {
       return { ...msg, parts, statusText: '' };
     case 'tool_start':
       parts.push({ type: 'tool', id: ev.id, name: ev.name, label: ev.label, icon: ev.icon, args: ev.args, status: 'running' });
-      return { ...msg, parts, statusText: '' };
+      return { ...msg, parts, statusText: '', step: ev.step || msg.step };
     case 'tool_end':
       return {
         ...msg,
@@ -63,7 +64,8 @@ function applyAgentEvent(msg, ev) {
         stats: { steps: ev.steps, tool_calls: ev.tool_calls, elapsed_ms: ev.elapsed_ms, usage: ev.usage },
       };
     case 'error':
-      return { ...msg, status: 'error', statusText: '', error: ev.message };
+      return { ...msg, status: 'error', statusText: '', error: ev.message, errorCode: ev.code || 'unknown',
+               retryAfter: ev.retry_after || null };
     default:
       return msg;
   }
@@ -179,7 +181,8 @@ export default function App() {
   // Code block buttons (rendered as sanitized HTML) are handled by event delegation.
   const handleChatClick = (e) => {
     const btn = e.target.closest('[data-action]');
-    if (!btn) return;
+    // Only the buttons our Markdown renderer made (see lib/markdown.js), never look-alikes in model output.
+    if (!btn || btn.getAttribute('data-vasco') !== CODE_ACTION_NONCE) return;
     const code = decodeURIComponent(btn.getAttribute('data-code') || '');
     if (btn.dataset.action === 'copy') {
       navigator.clipboard.writeText(code);
@@ -511,6 +514,10 @@ export default function App() {
     if (isGenerating) return;
     const text = (overrideText !== null ? overrideText : promptText).trim();
     if (!text && pendingAttachments.length === 0) return;
+    if (!navigator.onLine) {
+      showToast('📡 Vous êtes hors ligne : le message sera à renvoyer une fois la connexion revenue.');
+      return; // the text stays in the input box
+    }
 
     const useDT = overrideDeepThink !== null ? overrideDeepThink : deepThink;
     const attachmentsToSend = [...pendingAttachments];
@@ -548,8 +555,10 @@ export default function App() {
   };
 
   // Streams one agent run into a new assistant message of conversation `convId`.
-  const runAgent = async (convId, history, attachments, useDT) => {
+  const runAgent = async (convId, history, attachments, useDT, engine = null) => {
     const apiMessages = history.map((m) => ({ role: m.role, content: m.content || '' }));
+    const provider = engine?.provider || selectedProvider;
+    const model = engine?.model || selectedModel;
     const updateLast = (fn) =>
       setConversations((prev) =>
         prev.map((c) => {
@@ -563,7 +572,8 @@ export default function App() {
     setConversations((prev) =>
       prev.map((c) =>
         c.id === convId
-          ? { ...c, messages: [...c.messages, { role: 'assistant', content: '', parts: [], sources: [], status: 'streaming' }] }
+          ? { ...c, messages: [...c.messages, { role: 'assistant', content: '', parts: [], sources: [], status: 'streaming',
+                                                  startedAt: Date.now(), provider }] }
           : c
       )
     );
@@ -585,8 +595,8 @@ export default function App() {
     try {
       await streamAgent(
         {
-          provider: selectedProvider,
-          model: selectedModel,
+          provider,
+          model,
           messages: apiMessages,
           attachments,
           deep_think: useDT,
@@ -606,7 +616,10 @@ export default function App() {
       );
       flush();
       updateLast((m) =>
-        m.status === 'streaming' ? { ...m, status: 'error', error: 'Connexion interrompue avant la fin de la réponse.' } : m
+        m.status === 'streaming'
+          ? { ...m, status: 'error', errorCode: 'network', content: textOfParts(m),
+              error: 'Connexion interrompue avant la fin de la réponse.' }
+          : m
       );
       if (autoTTS && finalText) handleSpeakText(finalText);
       if (imageGen) setImageGen(false);
@@ -616,8 +629,12 @@ export default function App() {
       if (err.name === 'AbortError') {
         updateLast((m) => ({ ...m, status: 'stopped', content: textOfParts(m) }));
       } else {
-        updateLast((m) => ({ ...m, status: 'error', error: err.message, content: textOfParts(m) }));
-        if (err.status === 401) showToast('🔒 Session expirée : reconnectez-vous.');
+        updateLast((m) => ({ ...m, status: 'error', error: err.message, errorCode: err.code || 'unknown',
+                             retryAfter: err.retryAfter || null, content: textOfParts(m) }));
+        if (err.status === 401) {
+          showToast('🔒 Session expirée : reconnectez-vous.');
+          setUser(null); // back to the sign-in page (the conversation stays saved on this device)
+        }
       }
     } finally {
       abortRef.current = null;
@@ -636,15 +653,53 @@ export default function App() {
     abortRef.current?.abort();
   };
 
-  const handleRegenerate = () => {
+  const handleRegenerate = (engine = null) => {
     if (isGenerating || !currentConversation) return;
+    if (!navigator.onLine) return showToast('📡 Vous êtes hors ligne.');
     const msgs = currentConversation.messages;
     if (msgs.length < 2 || msgs[msgs.length - 1].role !== 'assistant') return;
     const history = msgs.slice(0, -1);
     const convId = currentConversation.id;
     setConversations((prev) => prev.map((c) => (c.id === convId ? { ...c, messages: history } : c)));
-    runAgent(convId, history, lastAttachmentsRef.current[convId] || [], deepThink);
+    runAgent(convId, history, lastAttachmentsRef.current[convId] || [], deepThink, engine);
   };
+
+  // "Try with Vasco Cloud": the chosen provider failed (key, quota, overload…); the free engine always answers.
+  const handleRetryWithFree = () => {
+    setSelectedProvider('vasco_free');
+    setSelectedModel('openai');
+    localStorage.setItem('vasco_provider', 'vasco_free');
+    localStorage.setItem('vasco_model', 'openai');
+    handleRegenerate({ provider: 'vasco_free', model: 'openai' });
+  };
+
+  // Esc stops the answer being written; the tab title shows that Vasco is working.
+  useEffect(() => {
+    if (!isGenerating) return undefined;
+    const previousTitle = document.title;
+    document.title = '⏳ Vasco répond…';
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !voiceModeOpen) handleStop();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.title = previousTitle;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [isGenerating, voiceModeOpen]);
+
+  // Connection state: a banner while offline, and no sending into the void.
+  const [online, setOnline] = useState(() => navigator.onLine !== false);
+  useEffect(() => {
+    const up = () => setOnline(true);
+    const down = () => setOnline(false);
+    window.addEventListener('online', up);
+    window.addEventListener('offline', down);
+    return () => {
+      window.removeEventListener('online', up);
+      window.removeEventListener('offline', down);
+    };
+  }, []);
 
   const handleSpeakText = async (text) => {
     if (activeAudioRef.current) {
@@ -988,6 +1043,12 @@ export default function App() {
           </div>
         </header>
 
+        {!online && (
+          <div className="offline-banner" role="status">
+            📡 Hors ligne : vos discussions restent sur cet appareil, l'envoi reprendra quand la connexion reviendra.
+          </div>
+        )}
+
         {/* Chat Scroll Container */}
         <div ref={chatScrollRef} className="chat-scroll-container" onClick={handleChatClick}>
           {!currentConversation || currentConversation.messages.length === 0 ? (
@@ -1128,7 +1189,8 @@ export default function App() {
                         isLast={idx === currentConversation.messages.length - 1}
                         onCopy={(text) => navigator.clipboard.writeText(text || '')}
                         onSpeak={handleSpeakText}
-                        onRegenerate={isGenerating ? null : handleRegenerate}
+                        onRegenerate={isGenerating ? null : () => handleRegenerate()}
+                        onRetryWithFree={isGenerating ? null : handleRetryWithFree}
                         onOpenImage={setLightboxSrc}
                       />
                     )}
@@ -1478,14 +1540,18 @@ export default function App() {
             </div>
           </div>
           <div className="canvas-body">
+            <div className="canvas-warning" role="note">
+              Code écrit par l'IA, isolé du site : n'y saisissez jamais de mot de passe.
+            </div>
             <iframe
               id="canvas-iframe"
               title="Vasco Canvas"
               sandbox="allow-scripts allow-modals"
-              srcDoc={
+              referrerPolicy="no-referrer"
+              srcDoc={withPreviewCsp(
                 canvasHtml ||
                 `<body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:90vh;color:#64748b;text-align:center;"><div><h2>🖥️ Vasco Live Canvas</h2><p>Cliquez sur <b>▶ Aperçu Live</b> sur un bloc de code HTML/SVG généré par Vasco.</p></div></body>`
-              }
+              )}
             />
           </div>
         </aside>

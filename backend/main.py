@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import contextlib
 import json
@@ -1105,6 +1106,32 @@ def api_health():
                         headers={"Cache-Control": "no-store"})
 
 
+SSE_KEEPALIVE_S = 15.0
+
+
+async def with_keepalive(agen, every: float = SSE_KEEPALIVE_S):
+    """Items of `agen`, plus None whenever it stays silent for `every` seconds (sent as an SSE comment):
+    proxies and mobile networks drop idle connections, and the browser uses it to tell a slow answer
+    from a dead link. The underlying generator is never cancelled by a keep-alive."""
+    task = None
+    try:
+        while True:
+            task = asyncio.ensure_future(agen.__anext__())
+            while not (await asyncio.wait({task}, timeout=every))[0]:
+                yield None
+            try:
+                item = task.result()
+            except StopAsyncIteration:
+                return
+            yield item
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        await agen.aclose()
+
+
 @app.post("/api/agent/stream")
 async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(AI_LIMIT)):
     """
@@ -1118,7 +1145,7 @@ async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(AI_LIMI
 
     async def event_source():
         tool_calls = images = 0
-        async for event in run_agent(
+        async for event in with_keepalive(run_agent(
             provider=req.provider,
             model=req.model,
             messages=[m.model_dump() for m in req.messages],
@@ -1129,7 +1156,10 @@ async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(AI_LIMI
             custom_system_prompt=req.system_prompt,
             run_id=run_id,
             user_id=user["id"],
-        ):
+        )):
+            if event is None:  # nothing to send for a while (long tool, slow model): keep the link alive
+                yield ": ping\n\n"
+                continue
             if event.get("type") == "tool_end" and event.get("ok") and event.get("image_url"):
                 images += 1
             if event.get("type") == "done":
@@ -1143,8 +1173,8 @@ async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(AI_LIMI
 
     return StreamingResponse(
         event_source(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+        media_type="text/event-stream; charset=utf-8",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
     )
 
 

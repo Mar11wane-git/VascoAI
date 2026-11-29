@@ -203,6 +203,39 @@
   background: rgba(248, 113, 113, 0.08);
   border-radius: 10px;
 }
+/* The error block stacks its message and its actions (overrides the one-line flex of modern.css). */
+.agent-error[role="alert"] { flex-direction: column; align-items: stretch; gap: 8px; }
+.agent-error-text { display: flex; align-items: flex-start; gap: 8px; }
+.agent-error-text svg { flex-shrink: 0; margin-top: 2px; }
+.agent-error-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* Live progress while the agent works: step, tools, elapsed time */
+.agent-progress {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  opacity: 0.8;
+  font-variant-numeric: tabular-nums;
+}
+.agent-progress-inline { padding: 2px 4px; }
+
+/* Connection lost */
+.offline-banner {
+  margin: 8px 16px 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 0.82rem;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+}
+
+/* Live preview of model-written code */
+.canvas-warning {
+  padding: 6px 12px;
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-color);
+}
 
 /* Sources */
 .agent-sources { margin-top: 10px; width: 100%; }

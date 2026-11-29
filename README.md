@@ -133,6 +133,25 @@ L'ancien fichier `backend/users_db.json` est importé une seule fois puis renomm
 Les discussions sont synchronisées avec le compte (table `conversations`, `/api/conversations`) : elles suivent
 l'utilisateur sur tous ses appareils. Le navigateur garde aussi une copie locale, qui sert hors ligne.
 
+## 🖥️ Interface
+
+- **Streaming SSE robuste** : le serveur envoie un `: ping` toutes les 15 s pendant les étapes silencieuses
+  (outils longs) ; le navigateur gère `\r\n`, les trames coupées, la dernière trame sans ligne vide, et détecte
+  un flux muet depuis 60 s au lieu d'attendre indéfiniment.
+- **Erreurs de connexion** : messages clairs (hors ligne, serveur injoignable, session expirée, 429 avec délai,
+  fichiers trop lourds…), bandeau « Hors ligne » et envoi bloqué (le texte reste dans la zone de saisie).
+  Une erreur du fournisseur propose « Réessayer » et, si besoin, « Essayer avec Vasco Cloud ».
+- **Pendant que l'agent travaille** : étape, nombre d'outils et temps écoulé en direct, `Échap` pour arrêter,
+  titre de l'onglet « ⏳ Vasco répond… », annonces pour lecteurs d'écran (`aria-live`).
+- **Markdown/HTML du modèle** (`src/lib/markdown.js`, traité comme non fiable) : liste blanche de balises et
+  d'attributs (ni `style`, ni formulaires, ni iframes, classes limitées à la coloration du code), images
+  externes remplacées par un lien (pas de fuite de données par une URL d'image), boutons « Copier / Aperçu »
+  authentifiés par un secret de la page. L'aperçu HTML tourne dans une iframe isolée avec une CSP qui bloque
+  les requêtes réseau des scripts.
+- **Windows / Linux / macOS** : `npm run dev` trouve le Python du venv sur chaque système (`VASCO_PYTHON` pour
+  le forcer), relaie aussi le WebSocket du mode vocal, et arrête le backend qu'il a lancé ; `.gitattributes`
+  fixe les fins de ligne. Tests du frontend : `cd react-app; npm test`.
+
 ## 🗄️ Base de données : migrations, pool, sauvegardes
 
 - **Migrations versionnées** (`backend/migrations.py`, table `schema_migrations`) : appliquées au démarrage,

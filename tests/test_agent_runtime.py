@@ -325,6 +325,22 @@ def test_admin_stats(client, user, monkeypatch):
     assert client.get("/api/admin/stats", headers=user["headers"]).status_code == 403
 
 
+# ----------------------------- SSE keep-alive -----------------------------
+def test_keepalive_pings_a_silent_stream_without_cancelling_it():
+    from backend import main
+
+    async def slow():
+        yield {"type": "start"}
+        await asyncio.sleep(0.35)  # e.g. a long tool call
+        yield {"type": "done"}
+
+    async def collect():
+        return [x async for x in main.with_keepalive(slow(), every=0.1)]
+
+    out = asyncio.run(collect())
+    assert out[0] == {"type": "start"} and out[-1] == {"type": "done"} and out.count(None) >= 2
+
+
 # ----------------------------- Pricing -----------------------------
 def test_cost_estimates(monkeypatch):
     assert pricing.estimate_cost("vasco_free", "openai", 10**6, 10**6) == 0.0

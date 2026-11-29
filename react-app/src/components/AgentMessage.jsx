@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
-  AlertTriangle, Brain, Check, ChevronDown, Copy, Info, RefreshCw, Square, Volume2, X,
+  AlertTriangle, Brain, Check, ChevronDown, Copy, Info, RefreshCw, Square, Volume2, X, Zap,
 } from 'lucide-react';
 import { renderMarkdown } from '../lib/markdown.js';
 import { toolIcon } from '../lib/icons.js';
@@ -217,9 +217,47 @@ function Sources({ sources }) {
   );
 }
 
-export default function AgentMessage({ msg, isLast, onCopy, onSpeak, onRegenerate, onOpenImage }) {
+/** Seconds since `since`, ticking once a second while `active`. */
+function useElapsed(since, active) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return undefined;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active]);
+  return since ? Math.max(0, Math.round((now - since) / 1000)) : null;
+}
+
+// Errors the free engine can get around (the chosen provider's key, quota or availability).
+const SWITCHABLE = new Set(['auth', 'quota', 'rate_limit', 'overloaded', 'server', 'timeout', 'not_found', 'config']);
+
+function ErrorBlock({ msg, isLast, onRegenerate, onRetryWithFree }) {
+  const canSwitch = SWITCHABLE.has(msg.errorCode) && msg.provider && msg.provider !== 'vasco_free';
+  return (
+    <div className="agent-error" role="alert">
+      <div className="agent-error-text"><AlertTriangle size={15} /> <span>{msg.error}</span></div>
+      {isLast && (onRegenerate || onRetryWithFree) && (
+        <div className="agent-error-actions">
+          {onRegenerate && (
+            <button className="msg-action-btn" onClick={onRegenerate}>
+              <RefreshCw size={14} /><span>Réessayer{msg.retryAfter ? ` (dans ${Math.ceil(msg.retryAfter)} s)` : ''}</span>
+            </button>
+          )}
+          {canSwitch && onRetryWithFree && (
+            <button className="msg-action-btn" onClick={onRetryWithFree}>
+              <Zap size={14} /><span>Essayer avec Vasco Cloud</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function AgentMessage({ msg, isLast, onCopy, onSpeak, onRegenerate, onRetryWithFree, onOpenImage }) {
   const streaming = msg.status === 'streaming';
   const parts = msg.parts;
+  const elapsed = useElapsed(msg.startedAt, streaming);
 
   // Legacy messages (before the agent upgrade) have no parts.
   if (!parts) {
@@ -240,6 +278,12 @@ export default function AgentMessage({ msg, isLast, onCopy, onSpeak, onRegenerat
   const showWaiting =
     streaming &&
     (Boolean(msg.statusText) || parts.length === 0 || (parts[lastIdx].type === 'tool' && parts[lastIdx].status !== 'running'));
+  const toolCount = parts.filter((p) => p.type === 'tool').length;
+  const progress = [
+    msg.step > 1 ? `étape ${msg.step}` : '',
+    toolCount ? `${toolCount} outil${toolCount > 1 ? 's' : ''}` : '',
+    elapsed >= 2 ? `${elapsed} s` : '',
+  ].filter(Boolean).join(' · ');
 
   return (
     <>
@@ -251,12 +295,18 @@ export default function AgentMessage({ msg, isLast, onCopy, onSpeak, onRegenerat
           return <Markdown key={i} text={p.text} streaming={streaming && i === lastIdx} />;
         })}
         {showWaiting && (
-          <motion.div className="agent-working" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+          <motion.div className="agent-working" initial={{ opacity: 0 }} animate={{ opacity: 1 }} aria-live="polite">
             <span className="agent-orb" aria-hidden="true" />
             <span className="shimmer-text">{msg.statusText || (parts.length ? 'Analyse des résultats…' : 'Vasco réfléchit…')}</span>
+            {progress && <span className="agent-progress">{progress}</span>}
           </motion.div>
         )}
-        {msg.status === 'error' && <div className="agent-error"><AlertTriangle size={15} /> {msg.error}</div>}
+        {streaming && !showWaiting && progress && (
+          <div className="agent-progress agent-progress-inline" aria-hidden="true">{progress} · Échap pour arrêter</div>
+        )}
+        {msg.status === 'error' && (
+          <ErrorBlock msg={msg} isLast={isLast} onRegenerate={onRegenerate} onRetryWithFree={onRetryWithFree} />
+        )}
         {msg.status === 'stopped' && <div className="agent-notice"><Square size={12} /> Génération arrêtée.</div>}
       </div>
 
@@ -268,7 +318,7 @@ export default function AgentMessage({ msg, isLast, onCopy, onSpeak, onRegenerat
           {msg.content && (
             <button className="msg-action-btn" onClick={() => onSpeak(msg.content)}><Volume2 size={14} /><span>Écouter</span></button>
           )}
-          {isLast && onRegenerate && (
+          {isLast && onRegenerate && msg.status !== 'error' && (
             <button className="msg-action-btn" onClick={onRegenerate}><RefreshCw size={14} /><span>Régénérer</span></button>
           )}
           {msg.stats && (
