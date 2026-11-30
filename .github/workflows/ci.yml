@@ -53,7 +53,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt pytest pytest-cov "moto[server]"
+      - run: pip install -r requirements.txt pytest pytest-cov pytest-github-actions-annotate-failures "moto[server]"
       - name: Start the S3 emulator
         run: |
           moto_server -H 127.0.0.1 -p 54330 > moto.log 2>&1 &
@@ -84,7 +84,8 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt pytest
+      # (the annotate plugin turns each failed test into an annotation readable without repository rights)
+      - run: pip install -r requirements.txt pytest pytest-github-actions-annotate-failures
       - run: python -m pytest tests -q
 
   frontend:

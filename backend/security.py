@@ -113,12 +113,23 @@ def _add(name: str, ident: str, window_s: int, amount: int) -> Tuple[int, int]:
             (key, amount, end),
         )
     else:
-        db.execute(
-            "INSERT INTO rate_limits (k, hits, expires_at) VALUES (%s, %s, %s) "
-            "ON DUPLICATE KEY UPDATE hits = hits + VALUES(hits)",
-            (key, amount, end),
-        )
-        row = db.query_one("SELECT hits FROM rate_limits WHERE k=%s", (key,))
+        # The new total must come from this statement itself: a separate SELECT would also see increments made
+        # by concurrent requests in between, and refuse requests that are within the limit. LAST_INSERT_ID(x)
+        # keeps x for this connection only, so it is exactly this request's total.
+        def add(cur) -> int:
+            affected = db._run(
+                cur,
+                "INSERT INTO rate_limits (k, hits, expires_at) VALUES (%s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE hits = LAST_INSERT_ID(hits + VALUES(hits))",
+                (key, amount, end),
+            )
+            if affected == 1:  # a new row: the counter is just this amount
+                return amount
+            db._run(cur, "SELECT LAST_INSERT_ID() AS hits")
+            return int(cur.fetchall()[0]["hits"])
+
+        db.ensure_initialized()
+        row = {"hits": db._with_retry(add)}
     if random.random() < 0.02:  # occasional cleanup of finished windows
         db.execute("DELETE FROM rate_limits WHERE expires_at < %s", (int(time.time()) - 60,))
     return (int(row["hits"]) if row else amount), end
