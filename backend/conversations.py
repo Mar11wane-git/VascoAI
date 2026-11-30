@@ -6,7 +6,7 @@ changes and merges the server's list when the user signs in. Deletions leave a t
 import json
 import re
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
 
 from backend import db
 
@@ -26,27 +26,58 @@ def _check_id(conv_id: str) -> str:
     return conv_id
 
 
-def list_conversations(user_id: str) -> Dict[str, Any]:
+STREAM_BATCH = 20  # conversations read per query while streaming the list
+
+
+def _conversation(r: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        messages = json.loads(r["data"] or "[]")
+    except ValueError:
+        messages = []
+    return {"id": r["id"], "title": r["title"], "messages": messages,
+            "createdAt": int(r["created_ms"] or 0), "updatedAt": int(r["updated_ms"] or 0)}
+
+
+def list_conversations(user_id: str, since: int = 0) -> Dict[str, Any]:
+    """Everything changed after `since` (ms, 0 = all): conversations and the ids deleted since."""
     rows = db.query(
         "SELECT id, title, data, created_ms, updated_ms, deleted FROM conversations "
-        "WHERE user_id=%s ORDER BY updated_ms DESC",
-        (user_id,),
+        "WHERE user_id=%s AND updated_ms > %s ORDER BY updated_ms DESC",
+        (user_id, int(since or 0)),
     )
-    convs: List[Dict[str, Any]] = []
-    deleted: List[str] = []
-    for r in rows:
-        if r["deleted"]:
-            deleted.append(r["id"])
-            continue
-        try:
-            messages = json.loads(r["data"] or "[]")
-        except ValueError:
-            messages = []
-        convs.append({
-            "id": r["id"], "title": r["title"], "messages": messages,
-            "createdAt": int(r["created_ms"] or 0), "updatedAt": int(r["updated_ms"] or 0),
-        })
-    return {"conversations": convs, "deleted": deleted}
+    return {"conversations": [_conversation(r) for r in rows if not r["deleted"]],
+            "deleted": [r["id"] for r in rows if r["deleted"]], "now": _now_ms()}
+
+
+def stream_conversations(user_id: str, since: int = 0) -> Iterator[str]:
+    """Same JSON as list_conversations, produced piece by piece: an account's history can exceed what a
+    serverless host lets a single response hold (4.5 MB on Vercel; streamed responses are exempt).
+    The ids are read first, so a database error still turns into a normal error response."""
+    now = _now_ms()
+    index = db.query(
+        "SELECT id, deleted FROM conversations WHERE user_id=%s AND updated_ms > %s ORDER BY updated_ms DESC",
+        (user_id, int(since or 0)),
+    )
+    live = [r["id"] for r in index if not r["deleted"]]
+    deleted = [r["id"] for r in index if r["deleted"]]
+
+    def body() -> Iterator[str]:
+        yield '{"conversations":['
+        first = True
+        for i in range(0, len(live), STREAM_BATCH):
+            ids = live[i:i + STREAM_BATCH]
+            marks = ",".join(["%s"] * len(ids))
+            rows = db.query(
+                f"SELECT id, title, data, created_ms, updated_ms FROM conversations "
+                f"WHERE user_id=%s AND deleted=0 AND id IN ({marks}) ORDER BY updated_ms DESC",
+                (user_id, *ids),
+            )
+            for r in rows:
+                yield ("" if first else ",") + json.dumps(_conversation(r), ensure_ascii=False, separators=(",", ":"))
+                first = False
+        yield '],"deleted":' + json.dumps(deleted) + ',"now":' + str(now) + "}"
+
+    return body()
 
 
 def save_conversation(user_id: str, conv_id: str, title: str, messages: List[Any], created_ms: int = 0) -> int:

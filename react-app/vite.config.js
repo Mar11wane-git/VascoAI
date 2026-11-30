@@ -60,6 +60,16 @@ export default defineConfig(({ command }) => ({
   build: {
     outDir: path.resolve(here, '../frontend'),
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        // Libraries in their own files: they change rarely, so after a deploy returning visitors only
+        // download the app's code again (every /static/assets file is cached for a year by the CDN).
+        manualChunks: {
+          react: ['react', 'react-dom'],
+          vendor: ['framer-motion', 'lucide-react', 'marked', 'dompurify', 'highlight.js/lib/common'],
+        },
+      },
+    },
   },
   server: {
     port: 5173,

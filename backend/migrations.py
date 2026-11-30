@@ -119,6 +119,48 @@ MIGRATIONS: List[Migration] = [
         )"""],
         indexes=[Index("videos", "idx_videos_user", ["user_id", "created_at"])],
     ),
+    Migration(
+        5, "error monitoring; query time limit through the PostgreSQL pooler",
+        mysql=["""CREATE TABLE IF NOT EXISTS error_events (
+            fingerprint      VARCHAR(40)  NOT NULL PRIMARY KEY,
+            source           VARCHAR(10)  NOT NULL DEFAULT 'server',
+            kind             VARCHAR(120) NOT NULL DEFAULT '',
+            message          VARCHAR(500) NOT NULL DEFAULT '',
+            location         VARCHAR(255) NOT NULL DEFAULT '',
+            stack            TEXT         NULL,
+            times_seen       INT          NOT NULL DEFAULT 1,
+            first_seen       DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_seen        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_request_id  VARCHAR(64)  NOT NULL DEFAULT '',
+            last_user_id     VARCHAR(32)  NOT NULL DEFAULT '',
+            release_tag      VARCHAR(40)  NOT NULL DEFAULT '',
+            resolved         TINYINT(1)   NOT NULL DEFAULT 0
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""],
+        pg=["""CREATE TABLE IF NOT EXISTS error_events (
+            fingerprint      VARCHAR(40)  NOT NULL PRIMARY KEY,
+            source           VARCHAR(10)  NOT NULL DEFAULT 'server',
+            kind             VARCHAR(120) NOT NULL DEFAULT '',
+            message          VARCHAR(500) NOT NULL DEFAULT '',
+            location         VARCHAR(255) NOT NULL DEFAULT '',
+            stack            TEXT         NULL,
+            times_seen       INTEGER      NOT NULL DEFAULT 1,
+            first_seen       TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_seen        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_request_id  VARCHAR(64)  NOT NULL DEFAULT '',
+            last_user_id     VARCHAR(32)  NOT NULL DEFAULT '',
+            release_tag      VARCHAR(40)  NOT NULL DEFAULT '',
+            resolved         SMALLINT     NOT NULL DEFAULT 0
+        )""",
+            # Behind a transaction-mode pooler (Neon "-pooler" URLs) a session can't SET statement_timeout,
+            # so it becomes the default of the app's database role: no query can hold a request for minutes.
+            # Skipped where the role may not change its own defaults.
+            """DO $$ BEGIN
+                EXECUTE format('ALTER ROLE %I SET statement_timeout = %L', current_user, '30s');
+                EXECUTE format('ALTER ROLE %I SET idle_in_transaction_session_timeout = %L', current_user, '60s');
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END $$"""],
+        indexes=[Index("error_events", "idx_error_events_seen", ["resolved", "last_seen"])],
+    ),
 ]
 
 _TABLE_SQL = """CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -150,6 +192,13 @@ def _apply_pending(cur: Any, pg: bool) -> List[int]:
 def migrate() -> List[int]:
     """Applies pending migrations in order; returns the versions applied now."""
     pg = db.is_postgres()
+    # Every serverless cold start comes through here: when the schema is already current, one cheap read
+    # replaces the lock and the checks below (and instances starting together don't queue on the lock).
+    try:
+        if current_version() >= MIGRATIONS[-1].version:
+            return []
+    except db.DatabaseError:
+        pass  # no schema_migrations table yet: the full path creates it
     with db.connection() as conn:
         if pg:
             # One transaction: PostgreSQL DDL is transactional (a failed migration leaves nothing behind), and a

@@ -188,7 +188,9 @@ L'outil `create_video` écrit le script ; le navigateur monte la vidéo (gratuit
   `python -m backend.migrations status` / `python -m backend.migrations up`
 - **Pool de connexions** (`DB_POOL_SIZE`, 10) : une connexion n'est vérifiée que si elle est restée inactive
   plus de 30 s, recyclée après 30 min, et une requête qui tombe sur une connexion morte est rejouée une fois
-  sur une nouvelle. Requêtes limitées à 30 s. Statistiques dans `/api/admin/stats`.
+  sur une nouvelle. Requêtes limitées à 30 s (sur Neon derrière le pooler : réglage du rôle, migration 5).
+  Statistiques dans `/api/admin/stats`. Au démarrage d'une instance, une seule lecture suffit quand le schéma
+  est déjà à jour (pas de verrou).
 - **Entretien automatique** (au plus une fois par heure, via `/api/health`) : sessions expirées, états OAuth,
   compteurs, réponses restées « en cours » après la mort d'une instance, rétention (réponses 180 jours,
   journal d'activité 1 an).
@@ -211,10 +213,35 @@ L'outil `create_video` écrit le script ; le navigateur monte la vidéo (gratuit
 ```powershell
 python -m pytest tests -q              # API, auth, discussions, outils, repli Pollinations (base MySQL "vasco_test")
 cd react-app; npm test                 # fusion des discussions entre appareils
-powershell -ExecutionPolicy Bypass -File deploy.ps1   # tests + build + Vercel, annulé si un test échoue
+powershell -ExecutionPolicy Bypass -File deploy.ps1   # tests + build + Vercel + vérification du site en ligne
+python scripts/smoke_test.py https://vasco-omega.vercel.app   # vérifie un site déployé (lecture seule)
 ```
 
-Les mêmes tests tournent sur GitHub Actions à chaque push (`.github/workflows/ci.yml`, avec un MySQL de test).
+GitHub Actions :
+- **CI** (`ci.yml`, à chaque push) : lint rapide (erreurs de syntaxe, noms inconnus), tests sur MySQL **et**
+  PostgreSQL, smoke test sur un serveur local, tests et build du frontend. Un nouveau push annule l'ancien run.
+- **Deploy** (`deploy.yml`, lancé à la main) : la CI complète puis `vercel deploy --prod` et le smoke test.
+  Secrets `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`. En cas d'échec : `vercel rollback --yes`.
+- **Uptime** (`monitor.yml`, toutes les 30 min) : smoke test de la production ; un échec envoie un e-mail.
+- **Database backup** (`backup.yml`, chaque nuit).
+
+## ⚡ Hébergement serverless (Vercel) et performances
+
+- **`vercel.json`** : durée max 300 s, région `iad1` (à côté de la base Neon us-east-1), fichiers
+  `/static/assets/*` servis par le CDN avec un cache d'un an (noms avec hash) ; `index.html` jamais en cache.
+- **Limites de Vercel** (`backend/hosting.py`) : toutes les attentes restent sous la durée max (agent 240 s,
+  images 150 s, toute autre requête API 285 s → erreur JSON 504 lisible au lieu de la page de Vercel).
+  Requêtes et réponses limitées à 4,5 Mo : les photos sont réduites dans le navigateur puis par le serveur
+  (≤ 2048 px, ≤ 900 Ko), chaque fichier part dans sa propre requête, un fichier trop gros est refusé avant
+  l'envoi avec la raison ; la liste des discussions est envoyée en flux (pas de limite de taille) et seules
+  les discussions modifiées depuis la dernière synchronisation sont redemandées (`?since=`).
+- **Démarrage à froid** : les bibliothèques lourdes (synthèse vocale, PDF, Word, HTML) ne sont chargées qu'au
+  premier usage ; le frontend est découpé (React, bibliothèques, application, lecteur vidéo chargé seulement
+  quand une vidéo s'affiche).
+- **Suivi des erreurs** (`backend/monitoring.py`) : erreurs du serveur, de l'agent et du navigateur (erreurs
+  non gérées, écrans plantés : `ErrorBoundary`) regroupées dans la table `error_events`, sans secrets.
+  Administrateurs : `GET /api/admin/errors`, `POST /api/admin/errors/<id>/resolve`. Avec `ALERT_WEBHOOK_URL`
+  (Discord, Slack…), un message à la première occurrence, au retour d'une erreur résolue et à 10/100/1000.
 
 ## 🛟 Services gratuits et replis
 

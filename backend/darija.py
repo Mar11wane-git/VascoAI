@@ -2,8 +2,10 @@ import asyncio
 import os
 import re
 from typing import Dict, Tuple, List, Any
-import edge_tts
 import httpx
+
+# edge_tts (and its aiohttp stack) is imported on first use: it is the slowest import of the app and
+# serverless cold starts pay for every module loaded at startup.
 
 # Common Moroccan Darija words in Latin/Arabizi script (including phonetic transcriptions from voice)
 DARIJA_LATIN_KEYWORDS = {
@@ -282,6 +284,8 @@ MP3_BYTES_PER_SECOND = 48_000 / 8  # edge-tts default output: audio-24khz-48kbit
 
 async def _tts_chunk(text: str, voice: str, rate: str, words: bool = False) -> Tuple[bytes, List[Dict[str, Any]]]:
     """MP3 of `text`, and (when `words`) each spoken word with its start/end in seconds."""
+    import edge_tts
+
     audio = bytearray()
     timings: List[Dict[str, Any]] = []
     kwargs = {"boundary": "WordBoundary"} if words else {}

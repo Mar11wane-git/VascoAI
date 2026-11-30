@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, Response, RedirectResponse, HTMLResp
 from pydantic import BaseModel
 from starlette.datastructures import MutableHeaders
 
-from backend.file_processor import process_uploaded_file
+from backend.file_processor import normalize_attachments, process_uploaded_file
 from backend.web_search import (
     perform_web_search,
     format_search_results_for_prompt,
@@ -52,8 +52,8 @@ from backend.auth import (
 from backend import security
 from backend.security import RateLimited
 from backend.agent import runs as agent_runs
-from backend import maintenance, migrations, storage, videos
-from backend.observability import RequestLogMiddleware, setup_logging
+from backend import hosting, maintenance, migrations, monitoring, storage, videos
+from backend.observability import RequestLogMiddleware, log_event, setup_logging
 
 setup_logging()
 from backend.ai_providers import (
@@ -177,7 +177,41 @@ class SecurityMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+STREAMED_PATHS = {"/api/agent/stream"}  # these keep their own clock (the agent's AGENT_TIMEOUT_S)
+
+
+class DeadlineMiddleware:
+    """Pure ASGI: an API request that is still running after hosting.REQUEST_TIMEOUT_S gets a JSON 504.
+    On a serverless host this fires before the platform stops the function, so the browser gets a readable
+    error (and the log a line) instead of the host's own timeout page."""
+
+    def __init__(self, app_, seconds: float):
+        self.app = app_
+        self.seconds = seconds
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith("/api/") or scope["path"] in STREAMED_PATHS:
+            return await self.app(scope, receive, send)
+        started = False
+
+        async def send_tracked(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await asyncio.wait_for(self.app(scope, receive, send_tracked), self.seconds)
+        except asyncio.TimeoutError:
+            log_event("request_timeout", 30, path=scope["path"], seconds=self.seconds)
+            if not started:
+                await JSONResponse(status_code=504, content={
+                    "detail": "Le serveur a mis trop de temps à répondre. Réessayez dans un instant."})(
+                    scope, receive, send)
+
+
 app.add_middleware(SecurityMiddleware)
+app.add_middleware(DeadlineMiddleware, seconds=hosting.REQUEST_TIMEOUT_S)
 app.add_middleware(RequestLogMiddleware)  # outermost: logs every /api request, even refused ones
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
@@ -194,6 +228,15 @@ async def database_error_handler(_request: Request, exc: db.DatabaseError):
 @app.exception_handler(RateLimited)
 async def rate_limited_handler(_request: Request, exc: RateLimited):
     return JSONResponse(status_code=429, content={"detail": str(exc)}, headers={"Retry-After": str(exc.retry_after)})
+
+
+@app.exception_handler(Exception)
+async def unexpected_error_handler(request: Request, _exc: Exception):
+    """Any other error: JSON like every API answer, with the id that finds it in the logs and in
+    /api/admin/errors (the exception was recorded on its way out by RequestLogMiddleware)."""
+    request_id = request.scope.get("state", {}).get("request_id", "")
+    return JSONResponse(status_code=500, content={"detail": "Erreur interne du serveur. Réessayez.",
+                                                  "request_id": request_id})
 
 
 def _is_https(request: Request) -> bool:
@@ -757,8 +800,11 @@ class ConversationSaveRequest(BaseModel):
 
 
 @app.get("/api/conversations")
-def api_conversations(user: Dict[str, Any] = Depends(require_user)):
-    return _profile_call(conversations.list_conversations, user["id"])
+def api_conversations(since: int = 0, user: Dict[str, Any] = Depends(require_user)):
+    """The account's conversations changed after `since` (ms; 0 = all) and the ids deleted since, plus the
+    server's `now` for the next call. Streamed: a long history may exceed a serverless response limit."""
+    body = conversations.stream_conversations(user["id"], max(0, since))
+    return StreamingResponse(body, media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
 @app.put("/api/conversations/{conv_id}")
@@ -810,6 +856,18 @@ async def read_limited(upload: UploadFile, limit: int) -> Optional[bytes]:
         if size > limit:
             return None
         chunks.append(chunk)
+
+
+@app.get("/api/upload/config")
+def upload_config():
+    """Limits the browser checks before sending: files go one per request, and on a serverless host every
+    request (an upload, or a message with its photos) must fit the host's body limit."""
+    host_limit = hosting.REQUEST_BODY_LIMIT
+    return {
+        "max_files": MAX_UPLOAD_FILES,
+        "max_file_bytes": min(MAX_UPLOAD_FILE_BYTES, host_limit - 64_000) if host_limit else MAX_UPLOAD_FILE_BYTES,
+        "max_request_bytes": min(MAX_REQUEST_BYTES, host_limit - 64_000) if host_limit else MAX_REQUEST_BYTES,
+    }
 
 
 @app.post("/api/upload")
@@ -868,6 +926,9 @@ async def tts_endpoint(req: TTSRequest, user: Dict[str, Any] = Depends(TTS_LIMIT
     return Response(content=audio_bytes, media_type="audio/mpeg")
 
 
+IMAGE_TIMEOUT_S = 150
+
+
 @app.get("/api/image", dependencies=[Depends(ip_rate_limit("image", 400, 600))])
 async def image_proxy(p: str, w: int = 1024, h: int = 1024, s: int = 0, sig: str = "", r: str = "", m: str = ""):
     """AI image for generate_image / create_video. URLs are signed by the server (see backend/images.py);
@@ -875,7 +936,12 @@ async def image_proxy(p: str, w: int = 1024, h: int = 1024, s: int = 0, sig: str
     if not verify_image(p, w, h, s, sig, r, m):
         raise HTTPException(status_code=403, detail="Lien d'image invalide.")
     try:
-        data, ctype = await fetch_image(p, max(256, min(w, 1536)), max(256, min(h, 1536)), s, ref=r, model=m)
+        # One deadline for the keyed attempt and the anonymous retries together.
+        data, ctype = await asyncio.wait_for(
+            fetch_image(p, max(256, min(w, 1536)), max(256, min(h, 1536)), s, ref=r, model=m),
+            hosting.cap(IMAGE_TIMEOUT_S, margin=30))
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Le service d'images est trop lent. Réessayez.")
     except ImageError as e:
         raise HTTPException(status_code=e.status, detail=security.redact(e))
     except httpx.HTTPError as e:
@@ -1004,6 +1070,7 @@ async def chat_endpoint(req: ChatRequest, user: Dict[str, Any] = Depends(AI_LIMI
         raise HTTPException(status_code=400, detail="Aucun message fourni.")
 
     last_user_msg = req.messages[-1].content.strip()
+    attachments = normalize_attachments(req.attachments)
     sources: List[Dict[str, Any]] = []
     web_context = ""
 
@@ -1025,7 +1092,7 @@ async def chat_endpoint(req: ChatRequest, user: Dict[str, Any] = Depends(AI_LIMI
             provider=req.provider,
             model=req.model,
             messages=msg_dicts,
-            attachments=req.attachments,
+            attachments=attachments,
             deep_think=req.deep_think,
             web_search_context=web_context,
             custom_system_prompt=req.system_prompt,
@@ -1059,6 +1126,7 @@ async def chat_endpoint(req: ChatRequest, user: Dict[str, Any] = Depends(AI_LIMI
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=security.redact(ve))
     except Exception as e:
+        await run_in_threadpool(monitoring.capture_exception, e, where="/api/chat", user_id=user["id"])
         raise HTTPException(status_code=500, detail=security.redact(e))
 
 
@@ -1141,12 +1209,55 @@ def api_profile_usage(days: int = 30, user: Dict[str, Any] = Depends(require_use
 @app.get("/api/admin/stats")
 def api_admin_stats(hours: int = 24, user: Dict[str, Any] = Depends(require_user)):
     """Monitoring for administrators (ADMIN_EMAILS): runs, error rate and codes, latency, tools, spend."""
-    if not can_manage_server_keys(user):
-        raise HTTPException(status_code=403, detail="Réservé aux administrateurs.")
-    stats = agent_runs.admin_stats(max(1, min(hours, 24 * 31)))
+    _require_admin(user)
+    hours = max(1, min(hours, 24 * 31))
+    stats = agent_runs.admin_stats(hours)
     stats["database"] = {"engine": "postgresql" if db.is_postgres() else "mysql",
                          "schema": migrations.status(), "pool": db.pool_stats()}
+    stats["errors"] = monitoring.summary(hours)
     return stats
+
+
+class ClientErrorReport(BaseModel):
+    kind: str = "Error"
+    message: str = ""
+    stack: str = ""
+    url: str = ""            # the page's path (no query string: it can carry OAuth codes)
+    component: str = ""      # React component stack, for crashes caught by the error boundary
+
+
+@app.post("/api/errors", status_code=202, dependencies=[Depends(ip_rate_limit("client-errors", 20, 600))])
+def report_client_error(report: ClientErrorReport):
+    """Errors the browser could not handle (uncaught exceptions, crashed views), grouped with the server's
+    in error_events. Public, so that the sign-in screen can report too; rate-limited per IP."""
+    if not report.message.strip() and not report.stack.strip():
+        raise HTTPException(status_code=400, detail="Rapport vide.")
+    where = urllib.parse.urlparse(report.url[:300]).path[:120]
+    stack = report.stack[:3000] + ("\n--- composants ---\n" + report.component[:1500] if report.component else "")
+    monitoring.record(source="client", kind=report.kind[:120] or "Error", message=report.message[:500],
+                      where=where, stack=stack, fingerprint_where="")
+    return {"status": "recorded"}
+
+
+def _require_admin(user: Dict[str, Any]) -> None:
+    if not can_manage_server_keys(user):
+        raise HTTPException(status_code=403, detail="Réservé aux administrateurs.")
+
+
+@app.get("/api/admin/errors")
+def api_admin_errors(all: bool = False, user: Dict[str, Any] = Depends(require_user)):
+    """Grouped errors (server, agent, browser), most recent first; `all=true` includes resolved ones."""
+    _require_admin(user)
+    return {"errors": monitoring.list_errors(include_resolved=all), "summary": monitoring.summary(24)}
+
+
+@app.post("/api/admin/errors/{fp}/resolve")
+def api_admin_error_resolve(fp: str, user: Dict[str, Any] = Depends(require_user)):
+    """Marks an error group as fixed; it reopens (and alerts) if it happens again."""
+    _require_admin(user)
+    if not re.fullmatch(r"[a-f0-9]{40}", fp) or not monitoring.resolve(fp):
+        raise HTTPException(status_code=404, detail="Erreur introuvable.")
+    return {"status": "resolved"}
 
 
 @app.get("/api/health")
@@ -1211,7 +1322,7 @@ async def agent_stream(req: AgentRequest, user: Dict[str, Any] = Depends(AI_LIMI
             provider=req.provider,
             model=req.model,
             messages=[m.model_dump() for m in req.messages],
-            attachments=req.attachments,
+            attachments=normalize_attachments(req.attachments),
             deep_think=req.deep_think,
             web_search=req.web_search,
             image_mode=req.image_gen,

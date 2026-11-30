@@ -7,7 +7,9 @@ Logging and monitoring.
   status and duration. Query strings are never logged (they can carry OAuth codes or states).
 - Agent runs log one "agent_run" line each (see agent/runner.py) and are kept in the agent_runs table
   for /api/admin/stats.
+- Unhandled exceptions are also grouped in the error_events table (see monitoring.py).
 """
+import asyncio
 import json
 import logging
 import os
@@ -86,8 +88,11 @@ class RequestLogMiddleware:
 
         try:
             await self.app(scope, receive, send_logged)
-        except Exception:
+        except Exception as exc:
             _access_log(scope, request_id, 500, started)
+            from backend import monitoring  # here: monitoring needs the database layer, loaded after this module
+            await asyncio.to_thread(monitoring.capture_exception, exc, where=scope.get("path", ""),
+                                    request_id=request_id)
             raise
 
 

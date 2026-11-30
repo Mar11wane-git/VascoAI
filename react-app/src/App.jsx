@@ -12,7 +12,11 @@ import VascoLogo from './components/VascoLogo.jsx';
 const ProfilePage = lazy(() => import('./components/profile/ProfilePage.jsx'));
 import { apiFetch, streamAgent } from './lib/api.js';
 import { CODE_ACTION_NONCE, withPreviewCsp } from './lib/markdown.js';
-import { deleteRemote, fetchRemote, loadSynced, mergeConversations, pushChanged, saveSynced } from './lib/convSync.js';
+import {
+  deleteRemote, fetchRemote, loadSince, loadSynced, mergeConversations, pushChanged, saveSince, saveSynced,
+} from './lib/convSync.js';
+import { attachmentsTooBig, getUploadConfig, uploadFiles } from './lib/uploads.js';
+import ErrorBoundary from './components/ErrorBoundary.jsx';
 import { toolIcon } from './lib/icons.js';
 
 function savePrefs(patch) {
@@ -257,13 +261,16 @@ export default function App() {
     setCurrentConvId(local[0].id);
 
     let cancelled = false;
-    fetchRemote()
+    // Only what changed since the last sync; everything when this device has no copy yet.
+    const since = local.some((c) => c.messages?.length) ? loadSince(userId) : 0;
+    fetchRemote(since)
       .then((remote) => {
         if (cancelled) return;
         setConversations((current) => {
           const { merged, synced } = mergeConversations(current, remote, syncedRef.current);
           syncedRef.current = synced;
           saveSynced(userId, synced);
+          saveSince(userId, remote.now);
           setCurrentConvId((id) => (merged.some((c) => c.id === id) ? id : merged[0]?.id));
           return merged.length ? merged : current;
         });
@@ -492,20 +499,20 @@ export default function App() {
   // File & Photo Upload
   const handleFilesUpload = async (fileList) => {
     if (!fileList || fileList.length === 0) return;
-    const formData = new FormData();
-    Array.from(fileList).forEach((f) => formData.append('files', f));
-    showToast(`⏳ Analyse de ${fileList.length} fichier(s)...`);
-
-    try {
-      const res = await apiFetch('/api/upload', { method: 'POST', body: formData });
-      const data = await res.json();
-      if (data.files) {
-        const valid = data.files.filter((f) => f.category !== 'error');
-        setPendingAttachments((prev) => [...prev, ...valid]);
-        showToast(`✅ ${valid.length} fichier(s) joint(s) !`);
-      }
-    } catch (_) {
-      showToast('❌ Erreur lors du chargement du fichier.');
+    const total = fileList.length;
+    showToast(`⏳ Analyse de ${total} fichier(s)...`);
+    const results = await uploadFiles(fileList, {
+      onProgress: (i, n) => n > 1 && showToast(`⏳ Analyse du fichier ${i}/${n}...`),
+    });
+    const valid = results.filter((f) => f.category !== 'error');
+    const failed = results.filter((f) => f.category === 'error');
+    if (valid.length) setPendingAttachments((prev) => [...prev, ...valid]);
+    if (failed.length) {
+      const first = failed[0];
+      showToast(`❌ ${first.filename ? first.filename + ' : ' : ''}${first.error || 'fichier illisible.'}` +
+                (failed.length > 1 ? ` (+${failed.length - 1} autre(s))` : ''));
+    } else {
+      showToast(`✅ ${valid.length} fichier(s) joint(s) !`);
     }
   };
 
@@ -521,6 +528,11 @@ export default function App() {
 
     const useDT = overrideDeepThink !== null ? overrideDeepThink : deepThink;
     const attachmentsToSend = [...pendingAttachments];
+    const tooBig = attachmentsToSend.length ? attachmentsTooBig(attachmentsToSend, await getUploadConfig()) : null;
+    if (tooBig) {
+      showToast(`⚠️ ${tooBig}`);
+      return; // the text and the attachments stay in the input box
+    }
 
     const userMsg = {
       role: 'user',
@@ -1184,15 +1196,17 @@ export default function App() {
                         </div>
                       </>
                     ) : (
-                      <AgentMessage
-                        msg={msg}
-                        isLast={idx === currentConversation.messages.length - 1}
-                        onCopy={(text) => navigator.clipboard.writeText(text || '')}
-                        onSpeak={handleSpeakText}
-                        onRegenerate={isGenerating ? null : () => handleRegenerate()}
-                        onRetryWithFree={isGenerating ? null : handleRetryWithFree}
-                        onOpenImage={setLightboxSrc}
-                      />
+                      <ErrorBoundary compact>
+                        <AgentMessage
+                          msg={msg}
+                          isLast={idx === currentConversation.messages.length - 1}
+                          onCopy={(text) => navigator.clipboard.writeText(text || '')}
+                          onSpeak={handleSpeakText}
+                          onRegenerate={isGenerating ? null : () => handleRegenerate()}
+                          onRetryWithFree={isGenerating ? null : handleRetryWithFree}
+                          onOpenImage={setLightboxSrc}
+                        />
+                      </ErrorBoundary>
                     )}
                   </div>
                 </div>

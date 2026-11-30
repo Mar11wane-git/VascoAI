@@ -20,3 +20,4 @@ tests/
 .github/
 deploy.ps1
 backups/
+scripts/

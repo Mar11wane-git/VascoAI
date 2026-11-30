@@ -1,11 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertTriangle, Brain, Check, ChevronDown, Copy, Info, RefreshCw, Square, Volume2, X, Zap,
 } from 'lucide-react';
 import { renderMarkdown } from '../lib/markdown.js';
 import { toolIcon } from '../lib/icons.js';
-import ReelPlayer from './ReelPlayer.jsx';
+// The video player (and its MP4 encoder) is downloaded only when a conversation contains a video.
+const ReelPlayer = lazy(() => import('./ReelPlayer.jsx'));
 
 const ease = [0.22, 1, 0.36, 1];
 
@@ -174,7 +175,11 @@ function ToolCard({ part, onOpenImage }) {
         <img className="tool-card-image" src={part.image_url} alt={part.args?.prompt || 'image'}
              loading="lazy" onClick={() => onOpenImage?.(part.image_url)} />
       )}
-      {part.video && status === 'ok' && <ReelPlayer video={part.video} />}
+      {part.video && status === 'ok' && (
+        <Suspense fallback={<div className="reel-loading">Chargement du lecteur vidéo…</div>}>
+          <ReelPlayer video={part.video} />
+        </Suspense>
+      )}
       {open && (
         <div className="tool-card-body">
           <div className="tool-card-section-title">Arguments</div>

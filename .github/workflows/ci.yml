@@ -3,10 +3,33 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_call:  # the Deploy workflow runs these same checks first
+
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the running checks pointless.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 jobs:
-  backend:
+  # Seconds-fast: code that can't even run (syntax errors, undefined names) fails before the long jobs.
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "ruff==0.17.6"
+      - run: ruff check --select E9,F63,F7,F82 --output-format github backend tests scripts index.py
+
+  backend:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       mysql:
         image: mysql:8.0
@@ -36,10 +59,19 @@ jobs:
           moto_server -H 127.0.0.1 -p 54330 > moto.log 2>&1 &
           for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:54330 && break; sleep 1; done
       - run: python -m pytest tests -q
+      - name: The app answers like production (smoke test on a local server)
+        run: |
+          python -m uvicorn backend.main:app --port 8000 > server.log 2>&1 &
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:8000/api/health && break; sleep 1; done
+          python scripts/smoke_test.py http://127.0.0.1:8000 || (cat server.log; exit 1)
+        env:
+          MYSQL_DATABASE: vasco_test
 
   # Same suite on PostgreSQL (production runs on Neon PostgreSQL).
   backend-postgres:
+    needs: lint
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16
@@ -63,6 +95,7 @@ jobs:
 
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: react-app

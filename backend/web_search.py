@@ -5,7 +5,11 @@ import re
 import urllib.parse
 from typing import List, Dict, Any
 import httpx
-from bs4 import BeautifulSoup
+
+
+def BeautifulSoup(*args, **kwargs):  # noqa: N802 - bs4 is imported on first use (serverless cold starts)
+    from bs4 import BeautifulSoup as _BeautifulSoup
+    return _BeautifulSoup(*args, **kwargs)
 
 # Shared persistent HTTP client for ultra-fast connection pooling
 _HTTP_CLIENT: httpx.AsyncClient | None = None

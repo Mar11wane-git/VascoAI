@@ -32,6 +32,7 @@ export function httpErrorMessage(status, detail = '') {
   if (status === 413) return 'Message ou fichiers trop volumineux.';
   if (status === 429) return detail || 'Trop de requêtes. Patientez un instant puis réessayez.';
   if (status === 503) return detail || 'Service momentanément indisponible. Réessayez dans un instant.';
+  if (status === 504) return detail || 'Le serveur a mis trop de temps à répondre. Réessayez dans un instant.';
   if (status >= 500) return 'Le serveur a rencontré une erreur. Réessayez dans un instant.';
   return detail || `Erreur ${status}.`;
 }

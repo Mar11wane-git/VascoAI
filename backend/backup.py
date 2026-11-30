@@ -30,8 +30,11 @@ from backend import db
 FORMAT = "vasco-backup"
 # Order matters on restore: users first (the others reference them).
 TABLES = ["users", "sessions", "user_profiles", "user_stats", "user_daily_usage", "user_activity",
-          "conversations", "agent_runs"]
-# Not backed up: rate_limits and oauth_states (short-lived), schema_migrations (rebuilt by restore).
+          "conversations", "agent_runs", "videos"]
+# Tables added by later migrations: a database from before them simply has nothing to export there.
+OPTIONAL_TABLES = {"videos"}
+# Not backed up: rate_limits and oauth_states (short-lived), error_events (monitoring),
+# schema_migrations (rebuilt by restore). The video files themselves stay in the bucket.
 BATCH = 500
 
 
@@ -79,9 +82,13 @@ def export(out_path: str, encrypt: bool = True) -> Dict[str, int]:
         gz.write((json.dumps(header) + "\n").encode())
         for table in TABLES:
             n = 0
-            for row in _rows(cur, table):
-                gz.write((json.dumps({"t": table, "r": row}, ensure_ascii=False) + "\n").encode())
-                n += 1
+            try:
+                for row in _rows(cur, table):
+                    gz.write((json.dumps({"t": table, "r": row}, ensure_ascii=False) + "\n").encode())
+                    n += 1
+            except db.DRIVER_ERRORS:
+                if table not in OPTIONAL_TABLES:
+                    raise
             counts[table] = n
     data = raw.getvalue()
     if encrypt:

@@ -27,10 +27,9 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import httpx
-from bs4 import BeautifulSoup
 
 from backend.images import REFERENCE_MODEL, image_url
-from backend.web_search import fetch_google_news_rss, fetch_wikipedia_fast
+from backend.web_search import BeautifulSoup, fetch_google_news_rss, fetch_wikipedia_fast
 
 # An honest bot User-Agent with a contact URL, as Wikimedia's robot policy requires
 # (generic or spoofed browser UAs get HTTP 403). Override with AGENT_USER_AGENT.

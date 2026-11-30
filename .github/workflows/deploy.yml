@@ -1,0 +1,67 @@
+name: Deploy
+
+# Deploys to Vercel production from GitHub, only after the full CI passes, then checks the live site.
+# Started by hand (Actions -> Deploy -> Run workflow): pushing never deploys on its own.
+# Same steps as deploy.ps1, without needing the local MySQL.
+#
+# Repository secrets (Settings -> Secrets and variables -> Actions):
+#   VERCEL_TOKEN        https://vercel.com/account/tokens
+#   VERCEL_ORG_ID       "orgId" in .vercel/project.json
+#   VERCEL_PROJECT_ID   "projectId" in .vercel/project.json
+# If the site check fails: vercel rollback --yes (or Vercel dashboard -> Deployments -> Instant Rollback).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: ${{ vars.PROD_URL || 'https://vasco-omega.vercel.app' }}
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+      PROD_URL: ${{ vars.PROD_URL || 'https://vasco-omega.vercel.app' }}
+    steps:
+      - name: Check configuration
+        run: |
+          if [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
+            echo "::error::Secrets VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID missing (see the top of deploy.yml)."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: react-app/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the frontend
+        working-directory: react-app
+        run: npm ci && npm run build
+      - name: Deploy to Vercel (production)
+        run: npx --yes vercel@66.6.0 deploy --prod --yes --token "$VERCEL_TOKEN"
+      - name: Check the live site
+        run: |
+          pip install "httpx>=0.27"
+          sleep 5
+          python scripts/smoke_test.py "$PROD_URL" || {
+            echo "::error::The deployed site fails its checks. Roll back: vercel rollback --yes"
+            exit 1
+          }

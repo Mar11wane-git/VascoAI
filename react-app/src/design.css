@@ -578,3 +578,41 @@ body { background: var(--bg-primary); }
   .welcome-logo-wrap::before, .welcome-logo-orbit, .auth-showcase-logo::before,
   .prompt-box::before, .tool-card.status-running { animation: none; }
 }
+
+/* ---- Error boundary (a crashed view, instead of a blank page) ---- */
+.error-boundary {
+  max-width: 440px;
+  margin: 18vh auto 0;
+  padding: 28px 24px;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  text-align: center;
+}
+.error-boundary h2 { margin: 0 0 8px; font-size: 1.15rem; }
+.error-boundary p { margin: 0 0 18px; color: var(--text-secondary); font-size: 0.9rem; line-height: 1.5; }
+.error-boundary__actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+.error-boundary button {
+  padding: 8px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.error-boundary button:hover { border-color: var(--border-focus); }
+.error-boundary--compact {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: none;
+  margin: 8px 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  text-align: left;
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+}
+
+.reel-loading { padding: 18px; color: var(--text-muted); font-size: 0.88rem; }

@@ -181,14 +181,20 @@ SECRET_ENV_KEYS = (
 )
 _KEY_PARAM_RE = re.compile(r"([?&](?:key|api_key|apikey|access_token|token)=)[^&\s\"']+", re.I)
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{12,}", re.I)
+# Well-known API key shapes, for keys that are not in this server's environment (e.g. one a user pasted, or
+# quoted back by a provider): Anthropic/OpenAI/OpenRouter/DeepSeek "sk-…", Google "AIza…", GitHub tokens.
+_KEY_SHAPE_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{20,}|AIza[0-9A-Za-z_\-]{30,}|gh[pousr]_[A-Za-z0-9]{30,}"
+                           r"|github_pat_[A-Za-z0-9_]{30,})")
 
 
 def redact(text: Any) -> str:
-    """Removes configured secrets (and key=... URL parameters) from a message before it leaves the server."""
+    """Removes configured secrets, well-known API key shapes and key=... URL parameters from a message
+    before it leaves the server (logs, errors shown to users, the error_events table)."""
     out = str(text or "")
     for name in SECRET_ENV_KEYS:
         val = (os.getenv(name) or "").strip()
         if len(val) >= 8:
             out = out.replace(val, "***")
+    out = _KEY_SHAPE_RE.sub("***", out)
     out = _KEY_PARAM_RE.sub(r"\1***", out)
     return _BEARER_RE.sub(r"\1***", out)

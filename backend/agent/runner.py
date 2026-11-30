@@ -41,7 +41,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
-from backend import security
+from backend import hosting, monitoring, security
 from backend.agent import runs
 from backend.agent.llm import BaseAdapter, ProviderError, ToolCall, build_adapter, provider_error_from_transport
 from backend.agent.pricing import estimate_cost
@@ -65,8 +65,10 @@ def _env_int(name: str, default: int) -> int:
 
 
 MAX_STEPS = 8
-AGENT_TIMEOUT_S = _env_int("AGENT_TIMEOUT_S", 240)        # whole run (stays under the host's 300 s limit)
-VOICE_TIMEOUT_S = _env_int("AGENT_VOICE_TIMEOUT_S", 60)    # spoken answers must come quickly
+# Whole run. Never longer than the host allows (with time left to send the final events and save the run):
+# on Vercel an AGENT_TIMEOUT_S above the function's max duration would get the stream cut mid-answer.
+AGENT_TIMEOUT_S = hosting.cap(_env_int("AGENT_TIMEOUT_S", 240), margin=30)
+VOICE_TIMEOUT_S = hosting.cap(_env_int("AGENT_VOICE_TIMEOUT_S", 60), margin=30)  # spoken answers come quickly
 ANSWER_RESERVE_S = 25          # time kept for the final answer: no new tool round past this point
 MAX_TOOL_CALLS_PER_RUN = _env_int("AGENT_MAX_TOOL_CALLS", 16)
 MAX_CALLS_PER_STEP = 8
@@ -518,6 +520,8 @@ async def run_agent(*, provider: str, model: str, messages: List[Dict[str, Any]]
     except Exception as e:  # never show internals to the user; the log has them
         status, error_code, error_detail = "error", "internal", security.redact(f"{type(e).__name__}: {e}")
         log.exception("agent run %s crashed", run_id)
+        await asyncio.to_thread(monitoring.capture_exception, e, source="agent", where=f"{provider}/{model}",
+                                request_id=run_id, user_id=user_id or "")
         yield {"type": "error", "code": "internal", "retry_after": None,
                "message": "Erreur interne de l'agent. Réessayez ; si cela continue, changez de modèle."}
     finally:

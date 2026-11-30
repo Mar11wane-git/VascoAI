@@ -1,0 +1,27 @@
+name: Uptime
+
+# Every 30 minutes: is production up, on the current schema, serving its files from the CDN?
+# A failed run e-mails the repository owner (GitHub's default notification for failed workflows).
+# It also triggers the hourly database housekeeping through /api/health.
+# The URL can be changed without editing this file: repository variable PROD_URL
+# (Settings -> Secrets and variables -> Actions -> Variables).
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "httpx>=0.27"
+      - run: python scripts/smoke_test.py "${{ vars.PROD_URL || 'https://vasco-omega.vercel.app' }}"

@@ -7,14 +7,16 @@ def _save(client, user, conv_id, title="Salam", messages=None, created_at=1000):
                       json={"title": title, "messages": messages, "created_at": created_at})
 
 
-def _list(client, user):
-    r = client.get("/api/conversations", headers=user["headers"])
+def _list(client, user, since=None):
+    url = "/api/conversations" + (f"?since={since}" if since is not None else "")
+    r = client.get(url, headers=user["headers"])
     assert r.status_code == 200
     return r.json()
 
 
 def test_save_and_list(client, user):
-    assert _list(client, user) == {"conversations": [], "deleted": []}
+    empty = _list(client, user)
+    assert empty["conversations"] == [] and empty["deleted"] == [] and empty["now"] > 0
     r = _save(client, user, "conv_1")
     assert r.status_code == 200 and r.json()["updatedAt"] > 0
     data = _list(client, user)
@@ -62,6 +64,32 @@ def test_invalid_id_is_rejected(client, user):
 def test_oversized_conversation_is_rejected(client, user):
     big = [{"role": "user", "content": "a" * 2_100_000}]
     assert _save(client, user, "conv_big", messages=big).status_code == 400
+
+
+def test_since_returns_only_later_changes(client, user):
+    _save(client, user, "conv_old")
+    _save(client, user, "conv_gone")
+    mark = _list(client, user)["now"]
+    import time
+    time.sleep(0.01)
+    _save(client, user, "conv_new")
+    client.delete("/api/conversations/conv_gone", headers=user["headers"])
+    later = _list(client, user, since=mark)
+    assert [c["id"] for c in later["conversations"]] == ["conv_new"]
+    assert later["deleted"] == ["conv_gone"]
+    assert later["now"] >= mark
+
+
+def test_long_history_streams_in_batches(client, user):
+    # More conversations than one streamed batch, each with text that needs JSON escaping.
+    from backend import conversations
+    n = conversations.STREAM_BATCH * 2 + 3
+    for i in range(n):
+        _save(client, user, f"conv_{i:03d}", title=f'"T{i}"', messages=[{"role": "user", "content": f"سلام\n{i}"}])
+    convs = _list(client, user)["conversations"]
+    assert len(convs) == n and len({c["id"] for c in convs}) == n
+    assert convs[0]["messages"][0]["content"] == f"سلام\n{n - 1}"
+    assert any(c["title"] == '"T0"' for c in convs)
 
 
 def test_title_defaults_and_is_trimmed(client, user):

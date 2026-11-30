@@ -54,10 +54,51 @@ export function fingerprint(conv) {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36) + ':' + str.length;
 }
 
-export async function fetchRemote() {
-  const res = await apiFetch('/api/conversations');
+// Server time of the last successful sync, minus a safety overlap (a save that was in flight while the
+// list was read may carry a slightly earlier time). Fetching again what was already merged is harmless.
+const SINCE_OVERLAP_MS = 60_000;
+const sinceKey = (userId) => `vasco_sync_since_${userId}`;
+
+export function loadSince(userId) {
+  try {
+    return Math.max(0, Number(localStorage.getItem(sinceKey(userId))) || 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function saveSince(userId, serverNow) {
+  if (!serverNow) return;
+  try {
+    localStorage.setItem(sinceKey(userId), String(Math.max(0, serverNow - SINCE_OVERLAP_MS)));
+  } catch (_) {}
+}
+
+/** Conversations changed on the server after `since` (0 = all): { conversations, deleted: [ids], now }. */
+export async function fetchRemote(since = 0) {
+  const res = await apiFetch(`/api/conversations${since ? `?since=${Math.floor(since)}` : ''}`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json(); // { conversations: [...], deleted: [ids] }
+  return res.json();
+}
+
+// A save request must fit the host's body limit (4.5 MB on Vercel). Past this size the photos are left
+// out of the synced copy; a conversation still too big stays on this device only.
+export const MAX_SYNC_BODY = 4_000_000;
+const MAX_SYNC_CHARS = 1_990_000; // the server keeps at most 2 000 000 characters per conversation
+
+/** The JSON body of a save, or null if the conversation is too big to sync. */
+export function syncBody(conv) {
+  const make = (messages) =>
+    JSON.stringify({ title: conv.title, messages, created_at: conv.createdAt || 0 });
+  const bytes = (s) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(s).length : s.length * 2);
+  const fits = (s) => s.length <= MAX_SYNC_CHARS && bytes(s) <= MAX_SYNC_BODY;
+  let body = make(cleanMessages(conv.messages));
+  if (fits(body)) return body;
+  const noPhotos = cleanMessages(conv.messages).map((m) =>
+    m.attachments?.length ? { ...m, attachments: m.attachments.map(({ data_url, ...a }) => a) } : m
+  );
+  body = make(noPhotos);
+  return fits(body) ? body : null;
 }
 
 /** Merges the server's list into the local one. Returns { merged, synced } (synced = new fingerprint map). */
@@ -104,10 +145,12 @@ export async function pushChanged(conversations, synced) {
     if (!c.messages?.length) continue;
     const fp = fingerprint(c);
     if (next[c.id] === fp) continue;
+    const body = syncBody(c);
+    if (!body) continue; // too big for the server: kept on this device
     const res = await apiFetch(`/api/conversations/${encodeURIComponent(c.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: c.title, messages: cleanMessages(c.messages), created_at: c.createdAt || 0 }),
+      body,
     });
     if (res.status === 401) throw new Error('unauthorized');
     if (res.ok) next[c.id] = fp;

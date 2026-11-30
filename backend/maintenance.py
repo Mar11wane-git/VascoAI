@@ -3,13 +3,14 @@ Database housekeeping, at most once an hour across all server instances (trigger
 which uptime monitors call regularly, and at startup):
   - sessions idle for longer than they stay valid, finished OAuth states, expired rate-limit counters;
   - agent runs left "running" by an instance that died (marked as errors, code "interrupted");
-  - retention: agent runs after RUNS_RETENTION_DAYS, activity log after ACTIVITY_RETENTION_DAYS.
+  - retention: agent runs after RUNS_RETENTION_DAYS, activity log after ACTIVITY_RETENTION_DAYS,
+    monitored errors not seen for 30 days.
 """
 import logging
 import time
 from typing import Dict
 
-from backend import db, security, videos
+from backend import db, monitoring, security, videos
 from backend.auth import SESSION_MAX_IDLE_DAYS
 from backend.observability import log_event
 
@@ -32,6 +33,7 @@ def run() -> Dict[str, int]:
         "activity_purged": db.execute(
             "DELETE FROM user_activity WHERE created_at < NOW() - INTERVAL %s DAY", (ACTIVITY_RETENTION_DAYS,)),
         "video_uploads_abandoned": videos.purge_abandoned(),
+        "errors_purged": monitoring.purge(),
     }
     log_event("db_maintenance", **done)
     return done
