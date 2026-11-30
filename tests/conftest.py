@@ -25,6 +25,9 @@ else:
     for name in ("DATABASE_URL", "POSTGRES_URL"):
         os.environ[name] = ""
 
+# Image tests choose their engine explicitly (a Gemini key in .env must not change which API they talk to).
+os.environ["IMAGE_PROVIDER"] = "pollinations"
+
 import socket  # noqa: E402
 
 import pytest  # noqa: E402

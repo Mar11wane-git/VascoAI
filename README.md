@@ -160,6 +160,11 @@ L'outil `create_video` écrit le script ; le navigateur monte la vidéo (gratuit
   scène est dessinée à partir d'elle par un modèle qui accepte une image de référence (`klein`, non payant
   chez Pollinations), avec la même graine pour toutes les scènes. Nécessite `POLLINATIONS_API_KEY` et une
   adresse publique (`APP_URL`) : en local, les scènes suivent seulement la description.
+- **Moteur d'images Gemini** (`IMAGE_PROVIDER=auto`, modèle `GEMINI_IMAGE_MODEL`, par défaut
+  `gemini-2.5-flash-image`) : utilisé dès que `GEMINI_API_KEY` est là, la fiche du personnage lui est envoyée
+  comme image de référence (aussi en local). Les images Gemini n'ont **pas de quota gratuit** : il faut activer
+  la facturation du projet Google AI. Sans elle (ou quota épuisé), Vasco repasse sur Pollinations et laisse
+  Gemini de côté 10 minutes ; `GET /api/admin/stats` → `images` dit quel moteur dessine.
 - **Formats 9:16, 16:9 et 1:1** : boutons sous la vidéo (les images du format choisi sont créées à la demande).
 - **Transitions** : fondu, glissement, zoom, volet, passage au noir (variées par défaut).
 - **Musique de fond** générée dans le navigateur (Web Audio, donc libre de droits) : calme, entraînante,

@@ -31,7 +31,7 @@ from backend.web_search import (
 from backend.darija import synthesize_speech_mp3, synthesize_speech_timed, detect_conversation_language
 from backend.voice import VoiceError, server_stt_available, transcribe_audio, voice_reply
 from backend.live import handle_live, live_available, create_live_token, run_live_tool
-from backend.images import ImageError, fetch_image, verify as verify_image
+from backend.images import ImageError, engine_status as image_engine_status, fetch_image, verify as verify_image
 from backend.auth import (
     register_email_user,
     login_email_user,
@@ -1229,6 +1229,7 @@ def api_admin_stats(hours: int = 24, user: Dict[str, Any] = Depends(require_user
     stats["database"] = {"engine": "postgresql" if db.is_postgres() else "mysql",
                          "schema": migrations.status(), "pool": db.pool_stats()}
     stats["errors"] = monitoring.summary(hours)
+    stats["images"] = image_engine_status()
     return stats
 
 
