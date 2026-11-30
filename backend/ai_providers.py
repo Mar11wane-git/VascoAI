@@ -7,6 +7,7 @@ import urllib.parse
 from typing import List, Dict, Any, Optional, Tuple
 import httpx
 from dotenv import load_dotenv, set_key
+from backend import settings
 from backend.settings import reload_env
 from backend.darija import (
     detect_conversation_language,
@@ -155,6 +156,7 @@ def save_api_keys(keys_dict: Dict[str, str]) -> Dict[str, Any]:
             clean_v = v.strip()
             os.environ[k] = clean_v
             set_key(ENV_PATH, k, clean_v)
+            settings.remember_file_value(k, clean_v)  # later edits of .env are still picked up
 
     return get_api_keys_status()
 

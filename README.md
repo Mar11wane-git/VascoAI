@@ -211,11 +211,26 @@ L'outil `create_video` écrit le script ; le navigateur monte la vidéo (gratuit
 ## ✅ Tests et déploiement
 
 ```powershell
-python -m pytest tests -q              # API, auth, discussions, outils, repli Pollinations (base MySQL "vasco_test")
-cd react-app; npm test                 # fusion des discussions entre appareils
+python -m pytest tests -q              # toute la suite (base MySQL "vasco_test"), sans réseau
+python -m pytest tests -q --cov=backend   # + couverture (minimum 70 % en CI)
+cd react-app; npm test                 # frontend : flux SSE, synchro, markdown, vidéo, envois
 powershell -ExecutionPolicy Bypass -File deploy.ps1   # tests + build + Vercel + vérification du site en ligne
 python scripts/smoke_test.py https://vasco-omega.vercel.app   # vérifie un site déployé (lecture seule)
 ```
+
+| Type | Où | Ce qui est vérifié |
+|---|---|---|
+| Unitaires | `test_units.py`, `test_tools.py`, `test_hosting.py`… | darija, voix, recherche web, images, fichiers PDF/Word, limites |
+| Intégration | `test_integration.py` | parcours complet : inscription → profil → fichiers → agent avec outil → synchro → reconnexion |
+| Authentification | `test_auth.py`, `test_auth_flows.py` | Google/GitHub OAuth (API simulées), device flow, e-mail non vérifié, sessions, mot de passe, suppression |
+| Fournisseurs IA | `test_providers.py` | OpenAI, DeepSeek, OpenRouter, Ollama, Vasco Cloud, Gemini, Claude : flux, appels d'outils, erreurs, replis |
+| Appels d'outils | `test_agent_tools.py`, `test_agent_runtime.py` | recherche, lecture de pages (SSRF), calculatrice, Python isolé, délais, quotas, parallélisme |
+| Sécurité | `test_security.py`, `test_security_policy.py` | **chaque route** exige une session sauf liste publique, isolation entre comptes, injections, en-têtes |
+| Charge | `test_concurrency.py`, `scripts/load_test.py` | limites exactes en parallèle, pool borné, inscriptions simultanées ; 30 utilisateurs, p95 < 1 s |
+| Déploiement | `test_deployment.py`, `scripts/smoke_test.py`, `scripts/e2e_browser.py` | `vercel.json`, fichiers envoyés, dépendances, réglages documentés, CI ; site en ligne ; navigateur réel |
+
+Les tests n'utilisent jamais Internet (`conftest.py` bloque toute connexion sortante) : les API externes sont
+simulées (`tests/fakes.py`), et l'IA du test navigateur est `scripts/fake_llm.py`.
 
 GitHub Actions :
 - **CI** (`ci.yml`, à chaque push) : lint rapide (erreurs de syntaxe, noms inconnus), tests sur MySQL **et**

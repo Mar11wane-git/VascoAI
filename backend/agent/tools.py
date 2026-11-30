@@ -209,7 +209,8 @@ async def tool_web_search(args: Dict[str, Any]) -> ToolOutput:
         if not isinstance(lst, list):
             continue
         for item in lst:
-            key = (item.get("url") or item.get("title", "")).lower()
+            # Same page from two engines, one with an encoded URL ("%28") and one without ("("), counts once.
+            key = urllib.parse.unquote(item.get("url") or item.get("title", "")).lower().rstrip("/")
             if not item.get("title") or key in seen:
                 continue
             seen.add(key)

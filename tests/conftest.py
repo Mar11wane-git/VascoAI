@@ -25,9 +25,36 @@ else:
     for name in ("DATABASE_URL", "POSTGRES_URL"):
         os.environ[name] = ""
 
+import socket  # noqa: E402
+
 import pytest  # noqa: E402
 
 from backend import db  # noqa: E402
+
+# No test may reach the internet: results would depend on outside services (and could spend real quotas).
+# Name lookups other than the local machine fail, and the test that tried is reported with the host name.
+# VASCO_TEST_ALLOW_NETWORK=1 lifts this (e.g. to debug against a real API by hand).
+_real_getaddrinfo = socket.getaddrinfo
+_LOCAL_HOSTS = {"", "localhost", "127.0.0.1", "::1", "testserver"}
+_network_attempts = []
+
+
+def _no_network_getaddrinfo(host, *args, **kwargs):
+    name = host.decode() if isinstance(host, bytes) else (host or "")
+    if name not in _LOCAL_HOSTS and os.getenv("VASCO_TEST_ALLOW_NETWORK") != "1":
+        _network_attempts.append(name)
+        raise socket.gaierror(socket.EAI_NONAME, f"tests must not use the network (tried {name})")
+    return _real_getaddrinfo(host, *args, **kwargs)
+
+
+socket.getaddrinfo = _no_network_getaddrinfo
+
+
+@pytest.fixture(autouse=True)
+def _offline():
+    _network_attempts.clear()
+    yield
+    assert not _network_attempts, f"this test tried to reach the internet: {sorted(set(_network_attempts))}"
 
 
 def _db_available() -> bool:

@@ -133,8 +133,13 @@ def register_email_user(name: str, email: str, password: str, user_agent: str = 
         raise ValueError("Un compte existe déjà avec cette adresse e-mail. Connectez-vous.")
 
     user_id = f"usr_{secrets.token_hex(8)}"
-    _insert_user(user_id, email_clean, name_clean, "email", default_avatar(name_clean),
-                 pwd_hash=security.hash_password(password))
+    try:
+        _insert_user(user_id, email_clean, name_clean, "email", default_avatar(name_clean),
+                     pwd_hash=security.hash_password(password))
+    except db.DatabaseError as e:
+        if db.is_duplicate(e):  # another sign-up with this address won the race since the check above
+            raise ValueError("Un compte existe déjà avec cette adresse e-mail. Connectez-vous.") from e
+        raise
     log_activity(user_id, "register", "Création du compte", ip)
     return create_session({"id": user_id, "provider": "email"}, "email", user_agent, ip)
 
@@ -188,8 +193,15 @@ def oauth_upsert_user(
 
     bg_color = "4285F4" if provider == "google" else "24292F"
     user_id = f"usr_{secrets.token_hex(8)}"
-    _insert_user(user_id, email_clean, name_clean, provider, avatar or default_avatar(name_clean, bg_color),
-                 username=username, provider_uid=provider_uid)
+    try:
+        _insert_user(user_id, email_clean, name_clean, provider, avatar or default_avatar(name_clean, bg_color),
+                     username=username, provider_uid=provider_uid)
+    except db.DatabaseError as e:
+        # Two first sign-ins with this account at once (double click, two tabs): join the one that won.
+        row = db.query_one("SELECT * FROM users WHERE email=%s", (email_clean,)) if db.is_duplicate(e) else None
+        if not row:
+            raise
+        return create_session(row, provider)
     log_activity(user_id, "register", f"Création du compte via {provider.capitalize()}")
     return create_session({"id": user_id, "provider": provider}, provider)
 

@@ -35,6 +35,15 @@ MAX_INTERESTS = 12
 MAX_AVATAR_BYTES = 600 * 1024
 AVATAR_RE = re.compile(r"^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$")
 
+
+def _is_image(kind: str, raw: bytes) -> bool:
+    """Whether `raw` starts like a real file of that kind (PNG, JPEG, WebP)."""
+    if kind == "png":
+        return raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if kind == "jpeg":
+        return raw.startswith(b"\xff\xd8\xff")
+    return raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+
 # Fields that count towards the "profile completion" score.
 COMPLETION_FIELDS = [
     ("avatar", "Photo de profil"), ("first_name", "Prénom"), ("last_name", "Nom"),
@@ -185,6 +194,8 @@ def update_avatar(user_id: str, data_url: str, ip: str = "") -> Dict[str, Any]:
         raise ValueError("Image corrompue.")
     if len(raw) > MAX_AVATAR_BYTES:
         raise ValueError("Image trop lourde (600 Ko maximum).")
+    if not _is_image(m.group(1), raw):  # the declared type must match the file's own signature
+        raise ValueError("Image corrompue.")
     db.execute("UPDATE users SET avatar=%s WHERE id=%s", (data_url.strip(), user_id))
     log_activity(user_id, "avatar", "Nouvelle photo de profil", ip)
     return get_profile(user_id)

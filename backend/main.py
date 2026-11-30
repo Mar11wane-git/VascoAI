@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import time
 import urllib.parse
 import uuid
 from html import escape as html_escape
@@ -454,15 +455,28 @@ def _render_oauth_popup_html(session: Optional[Dict[str, Any]] = None, error: st
     return response
 
 
+OLLAMA_PROBE_TTL_S = 30
+_ollama_probe: Dict[str, Any] = {"at": 0.0, "base": "", "tags": None}
+
+
 async def _installed_ollama_models() -> Optional[List[Dict[str, Any]]]:
-    """Lists the models actually installed in the local Ollama (None if Ollama isn't running)."""
+    """Lists the models actually installed in the local Ollama (None if Ollama isn't running).
+    The answer is kept OLLAMA_PROBE_TTL_S: the model list is asked for on every page load, and probing a
+    port where nothing listens can take seconds (e.g. on Windows)."""
     base = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/")
-    try:
-        async with httpx.AsyncClient(timeout=1.5) as client:
-            resp = await client.get(f"{base}/api/tags")
-            resp.raise_for_status()
-            tags = resp.json().get("models", [])
-    except Exception:
+    now = time.monotonic()
+    if _ollama_probe["base"] == base and now - _ollama_probe["at"] < OLLAMA_PROBE_TTL_S:
+        tags = _ollama_probe["tags"]
+    else:
+        try:
+            async with httpx.AsyncClient(timeout=1.5) as client:
+                resp = await client.get(f"{base}/api/tags")
+                resp.raise_for_status()
+                tags = resp.json().get("models", [])
+        except Exception:
+            tags = None
+        _ollama_probe.update(at=time.monotonic(), base=base, tags=tags)
+    if tags is None:
         return None
     models = []
     for t in tags:

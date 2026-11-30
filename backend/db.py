@@ -197,10 +197,15 @@ def _env_int(name: str, default: int) -> int:
 
 
 POOL_MAX = _env_int("DB_POOL_SIZE", 10)
+POOL_WAIT_S = 15        # longest wait for a free connection before giving up (503)
 IDLE_CHECK_S = 30
 MAX_LIFETIME_S = 30 * 60
 _pool: "queue.LifoQueue[tuple]" = queue.LifoQueue()  # (connection, created_at, last_used_at)
-_stats = {"opened": 0, "reused": 0, "recycled": 0, "dead": 0, "retried": 0}
+# At most POOL_MAX connections exist at once. Past that, a request waits a few milliseconds for one to come
+# back instead of opening (and then closing) an extra one: opening costs far more (TLS, authentication) than
+# any query here, and under load the churn of short-lived extra connections made every request slow.
+_slots = threading.BoundedSemaphore(POOL_MAX)
+_stats = {"opened": 0, "reused": 0, "recycled": 0, "dead": 0, "retried": 0, "waited": 0}
 
 
 def _alive(conn: Any) -> bool:
@@ -242,6 +247,7 @@ def _checkout(fresh: bool) -> tuple:
 
 
 def pool_stats() -> Dict[str, int]:
+    """size = idle connections kept; waited = requests that had to wait for a free connection."""
     return {"size": _pool.qsize(), "max": POOL_MAX, **_stats}
 
 
@@ -257,9 +263,24 @@ def _connection_lost(error: BaseException) -> bool:
     return False
 
 
+def _acquire_slot() -> None:
+    if _slots.acquire(blocking=False):
+        return
+    _stats["waited"] += 1
+    if not _slots.acquire(timeout=POOL_WAIT_S):
+        raise DatabaseError(f"Toutes les connexions ({POOL_MAX}) sont occupées depuis {POOL_WAIT_S} s.")
+
+
 @contextlib.contextmanager
 def connection(fresh: bool = False) -> Iterator[Any]:
-    conn, created = _checkout(fresh)
+    """A pooled connection for the duration of the block. Don't open a second one inside the block:
+    with every slot taken that would wait on itself (it would fail after POOL_WAIT_S, not hang)."""
+    _acquire_slot()
+    try:
+        conn, created = _checkout(fresh)
+    except BaseException:
+        _slots.release()
+        raise
     reusable = True
     try:
         yield conn
@@ -267,10 +288,21 @@ def connection(fresh: bool = False) -> Iterator[Any]:
         reusable = False
         raise DatabaseError(f"Erreur base de données : {e}") from e
     finally:
-        if reusable and _pool.qsize() < POOL_MAX and not getattr(conn, "closed", False):
-            _pool.put((conn, created, time.monotonic()))
-        else:
-            _close(conn)
+        try:
+            if reusable and not getattr(conn, "closed", False):
+                _pool.put((conn, created, time.monotonic()))
+            else:
+                _close(conn)
+        finally:
+            _slots.release()
+
+
+def is_duplicate(error: BaseException) -> bool:
+    """A DatabaseError caused by a UNIQUE / PRIMARY KEY conflict (e.g. two sign-ups racing on one e-mail)."""
+    cause = error.__cause__ if isinstance(error, DatabaseError) else error
+    if isinstance(cause, pymysql.err.IntegrityError):
+        return bool(cause.args) and cause.args[0] == 1062
+    return psycopg is not None and isinstance(cause, psycopg.errors.UniqueViolation)
 
 
 def _with_retry(fn):

@@ -53,19 +53,13 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt pytest "moto[server]"
+      - run: pip install -r requirements.txt pytest pytest-cov "moto[server]"
       - name: Start the S3 emulator
         run: |
           moto_server -H 127.0.0.1 -p 54330 > moto.log 2>&1 &
           for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:54330 && break; sleep 1; done
-      - run: python -m pytest tests -q
-      - name: The app answers like production (smoke test on a local server)
-        run: |
-          python -m uvicorn backend.main:app --port 8000 > server.log 2>&1 &
-          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:8000/api/health && break; sleep 1; done
-          python scripts/smoke_test.py http://127.0.0.1:8000 || (cat server.log; exit 1)
-        env:
-          MYSQL_DATABASE: vasco_test
+      # Unit, integration, auth, providers, tools, security, concurrency and deployment tests (no network).
+      - run: python -m pytest tests -q --cov=backend --cov-report=term --cov-fail-under=70
 
   # Same suite on PostgreSQL (production runs on Neon PostgreSQL).
   backend-postgres:
@@ -109,3 +103,64 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+
+  # The whole app as users get it: frontend built from source, real server and database, a stand-in AI
+  # (scripts/fake_llm.py), then the production checks, a load test and a browser session (headless Chrome).
+  e2e:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-password
+          MYSQL_DATABASE: vasco_e2e
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci-root-password"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: "3306"
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ci-root-password
+      MYSQL_DATABASE: vasco_e2e
+      OLLAMA_BASE_URL: http://127.0.0.1:11500
+      TRUST_PROXY: "true"  # the load test gives each simulated user its own IP
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: react-app/package-lock.json
+      - run: pip install -r requirements.txt
+      - name: Build the frontend from source
+        working-directory: react-app
+        run: npm ci && npm run build
+      - name: Start the stand-in AI and the server
+        run: |
+          python scripts/fake_llm.py 11500 > fake_llm.log 2>&1 &
+          python -m uvicorn backend.main:app --port 8000 > server.log 2>&1 &
+          for i in $(seq 1 40); do curl -s -o /dev/null http://127.0.0.1:8000/api/health && break; sleep 1; done
+      - name: Smoke test
+        run: python scripts/smoke_test.py http://127.0.0.1:8000
+      - name: Load test (30 users, 30 s)
+        run: python scripts/load_test.py http://127.0.0.1:8000 --users 30 --duration 30 --p95-ms 1000
+      - name: Browser test (headless Chrome)
+        run: python scripts/e2e_browser.py http://127.0.0.1:8000 --screenshot e2e.png
+      - name: Server log
+        if: failure()
+        run: tail -n 200 server.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-screenshot
+          path: e2e.png
+          if-no-files-found: ignore
+          retention-days: 7

@@ -25,3 +25,7 @@ vasco-llm/build/
 # Local database backups (personal data)
 backups/
 *.vbak
+
+# Test coverage data
+.coverage
+htmlcov/

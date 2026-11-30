@@ -88,7 +88,7 @@ def should_run_live_search(query: str, web_toggle_enabled: bool = True) -> bool:
     if any(q_clean.startswith(cs) for cs in code_starters):
         return False
 
-    return web_toggle_enabled or True
+    return bool(web_toggle_enabled)  # the user switched web search off: never search behind their back
 
 
 def extract_clean_keywords(raw_query: str) -> str:

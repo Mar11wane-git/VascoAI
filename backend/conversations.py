@@ -62,8 +62,8 @@ def stream_conversations(user_id: str, since: int = 0) -> Iterator[str]:
     deleted = [r["id"] for r in index if r["deleted"]]
 
     def body() -> Iterator[str]:
-        yield '{"conversations":['
-        first = True
+        # One chunk per batch (each chunk of a streamed response costs a trip through the thread pool).
+        head = '{"conversations":['
         for i in range(0, len(live), STREAM_BATCH):
             ids = live[i:i + STREAM_BATCH]
             marks = ",".join(["%s"] * len(ids))
@@ -72,10 +72,11 @@ def stream_conversations(user_id: str, since: int = 0) -> Iterator[str]:
                 f"WHERE user_id=%s AND deleted=0 AND id IN ({marks}) ORDER BY updated_ms DESC",
                 (user_id, *ids),
             )
-            for r in rows:
-                yield ("" if first else ",") + json.dumps(_conversation(r), ensure_ascii=False, separators=(",", ":"))
-                first = False
-        yield '],"deleted":' + json.dumps(deleted) + ',"now":' + str(now) + "}"
+            batch = ",".join(json.dumps(_conversation(r), ensure_ascii=False, separators=(",", ":")) for r in rows)
+            if batch:  # (a batch can come back empty: deleted meanwhile on another device)
+                yield head + ("," if not head else "") + batch
+                head = ""
+        yield head + '],"deleted":' + json.dumps(deleted) + ',"now":' + str(now) + "}"
 
     return body()
 
