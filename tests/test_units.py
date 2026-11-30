@@ -217,6 +217,28 @@ def test_anonymous_rate_limit_is_waited_out(monkeypatch):
     assert e.value.status == 502
 
 
+def test_free_api_at_capacity_is_retried(monkeypatch):
+    """Pollinations' free API answers 503 'at its limit right now. Retry after 10s' when it is busy."""
+    monkeypatch.setenv("POLLINATIONS_API_KEY", "")
+    waits = []
+
+    async def no_sleep(s):
+        waits.append(s)
+
+    monkeypatch.setattr(images.asyncio, "sleep", no_sleep)
+    busy = httpx.Response(503, json={"status": 503, "error": {"code": "SERVICE_UNAVAILABLE", "message":
+                          "The Classic API is at its limit right now. Retry after 10s, or get full access"}})
+    api = RouterAPI({"GET image.pollinations.ai/prompt/a pear": [
+        busy, busy, httpx.Response(200, content=JPEG, headers={"content-type": "image/jpeg"})]})
+    mock_httpx(monkeypatch, api.handler)
+    assert run(images.fetch_image("a pear", 512, 512, 1))[0] == JPEG
+    assert waits == [11, 11]
+    api.routes["GET image.pollinations.ai/prompt/a pear"] = [busy]
+    with pytest.raises(images.ImageError) as e:
+        run(images.fetch_image("a pear", 512, 512, 1))
+    assert e.value.status == 503  # "try again later", not a server fault
+
+
 # ----------------------------- reading files -----------------------------
 
 def _pdf(text: str) -> bytes:

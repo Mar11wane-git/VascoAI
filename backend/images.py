@@ -228,13 +228,16 @@ async def fetch_image(prompt: str, width: int, height: int, seed: int, ref: str 
 
         url = (f"https://image.pollinations.ai/prompt/{quoted}"
                f"?width={width}&height={height}&seed={seed}&nologo=true")
-        for _ in range(3):
+        for _ in range(4):
             r = await client.get(url)
             if r.status_code == 200 and r.headers.get("content-type", "").startswith("image/"):
                 return r.content, r.headers["content-type"]
-            m = re.search(r"Retry after (\d+)s", r.text)
-            if r.status_code in (402, 429) and m:  # anonymous limit: wait the time the service asks for
+            m = re.search(r"Retry after (\d+)\s*s", r.text, re.I)
+            # Anonymous limit (402/429) or the free API at capacity (503 "at its limit right now"): wait the
+            # time the service asks for, then try again.
+            if r.status_code in (402, 429, 503) and m:
                 await asyncio.sleep(min(int(m.group(1)) + 1, 50))
                 continue
             break
-        raise ImageError(f"Pollinations {r.status_code}: {r.text[:200]}", 429 if r.status_code in (402, 429) else 502)
+        busy = r.status_code in (402, 429, 503)
+        raise ImageError(f"Pollinations {r.status_code}: {r.text[:200]}", 503 if busy else 502)
