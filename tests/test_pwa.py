@@ -289,3 +289,30 @@ def test_offline_page_is_self_contained():
     for ref in re.findall(r'(?:src|href)="([^"]*)"', html):
         assert ref in ("/static/favicon.svg", "#"), ref
     assert "http://" not in html and "https://" not in html
+
+
+# --- Task 4: built service worker -------------------------------------------------------------
+
+import hashlib  # noqa: E402
+
+
+def test_built_service_worker_is_stamped_and_assets_exist():
+    frontend = os.path.join(ROOT, "frontend")
+    sw_path = os.path.join(frontend, "sw.js")
+    assert os.path.isfile(sw_path), "run `npm run build` in react-app"
+    with open(sw_path, encoding="utf-8") as f:
+        source = f.read()
+    assert "__VASCO_BUILD_ID__" not in source
+    build_id = re.search(r"BUILD_ID\s*=\s*'([^']*)'", source)
+    assert build_id and re.fullmatch(r"[0-9a-f]{12}", build_id.group(1))
+    # Same id on Windows and Linux builds: the HTML is hashed with its line endings normalised to LF.
+    with open(os.path.join(frontend, "index.html"), "rb") as f:
+        html = f.read().replace(b"\r", b"")
+    assert build_id.group(1) == hashlib.sha256(html).hexdigest()[:12]
+    precache = re.search(r"PRECACHE\s*=\s*\[(.*?)\]", source, re.S)
+    assert precache
+    urls = set(re.findall(r"'(/static/[^']+)'", precache.group(1))) | set(pwa.asset_urls())
+    assert urls
+    for url in urls:
+        assert url.startswith("/static/"), url
+        assert os.path.isfile(os.path.join(frontend, url[len("/static/"):])), url
