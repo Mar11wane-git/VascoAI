@@ -261,3 +261,31 @@ def test_asset_urls_cover_tags_and_manifest():
         "/static/icons/splash-750x1334.png",
     ]
     assert {i["src"] for i in pwa.manifest("on")["icons"]} <= set(urls)
+
+
+# ----------------------------- Icons and offline page -----------------------------
+import re  # noqa: E402
+
+PUBLIC = os.path.join(ROOT, "react-app", "public")
+EXPECTED_ICONS = {
+    "icon-192.png": (192, 192), "icon-512.png": (512, 512), "icon-maskable-512.png": (512, 512),
+    "apple-touch-icon.png": (180, 180),
+    "splash-1170x2532.png": (1170, 2532), "splash-1125x2436.png": (1125, 2436), "splash-1179x2556.png": (1179, 2556),
+    "splash-1290x2796.png": (1290, 2796), "splash-750x1334.png": (750, 1334),
+}
+
+
+def test_pwa_icons_exist_with_exact_sizes():
+    from PIL import Image
+    for name, size in EXPECTED_ICONS.items():
+        with Image.open(os.path.join(PUBLIC, "icons", name)) as img:
+            assert img.size == size, name
+            assert img.mode == "RGB", name
+
+
+def test_offline_page_is_self_contained():
+    html = open(os.path.join(PUBLIC, "offline.html"), encoding="utf-8").read()
+    assert "Réessayer" in html and 'lang="fr"' in html
+    for ref in re.findall(r'(?:src|href)="([^"]*)"', html):
+        assert ref in ("/static/favicon.svg", "#"), ref
+    assert "http://" not in html and "https://" not in html
