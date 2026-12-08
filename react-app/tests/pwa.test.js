@@ -194,6 +194,21 @@ function bootWin(hash, response = { ok: true }) {
   return { win: { location, history }, fetchImpl, fetchCalls, order };
 }
 
+test('bootstrap: an installed app that is already on drops its install token without posting', async () => {
+  const b = bootWin('#pwa-install=a.b.c');
+  b.win.document = docWith('on');
+  const result = await consumeBetaFragment({ win: b.win, fetchImpl: b.fetchImpl });
+  assert.equal(result, 'none');
+  assert.equal(b.win.history.calls.length, 1, 'the token still leaves the address bar');
+  assert.equal(b.fetchCalls.length, 0);
+  assert.equal(b.win.location.reloads, 0);
+
+  const first = bootWin('#pwa-install=a.b.c');
+  first.win.document = docWith('off');
+  assert.equal(await consumeBetaFragment({ win: first.win, fetchImpl: first.fetchImpl }), 'accepted');
+  assert.deepEqual(first.fetchCalls[0].body, { install: 'a.b.c' });
+});
+
 test('bootstrap: beta code is posted after the hash is removed, then the page reloads', async () => {
   const b = bootWin('#pwa-beta=CODE');
   const result = await consumeBetaFragment({ win: b.win, fetchImpl: b.fetchImpl });

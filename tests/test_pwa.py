@@ -305,10 +305,16 @@ def test_built_service_worker_is_stamped_and_assets_exist():
     assert "__VASCO_BUILD_ID__" not in source
     build_id = re.search(r"BUILD_ID\s*=\s*'([^']*)'", source)
     assert build_id and re.fullmatch(r"[0-9a-f]{12}", build_id.group(1))
-    # Same id on Windows and Linux builds: the HTML is hashed with its line endings normalised to LF.
-    with open(os.path.join(frontend, "index.html"), "rb") as f:
-        html = f.read().replace(b"\r", b"")
-    assert build_id.group(1) == hashlib.sha256(html).hexdigest()[:12]
+    # The id covers the page, the worker's own source and the offline page, so a change to any of them
+    # (a worker-only fix included) gets a fresh cache. Line endings are normalised to LF so Windows and
+    # Linux builds of the same commit agree.
+    digest = hashlib.sha256()
+    for part in (os.path.join(frontend, "index.html"),
+                 os.path.join(ROOT, "react-app", "public", "sw.js"),
+                 os.path.join(frontend, "offline.html")):
+        with open(part, "rb") as f:
+            digest.update(f.read().replace(b"\r", b""))
+    assert build_id.group(1) == digest.hexdigest()[:12]
     precache = re.search(r"PRECACHE\s*=\s*\[(.*?)\]", source, re.S)
     assert precache
     urls = set(re.findall(r"'(/static/[^']+)'", precache.group(1))) | set(pwa.asset_urls())
@@ -316,3 +322,11 @@ def test_built_service_worker_is_stamped_and_assets_exist():
     for url in urls:
         assert url.startswith("/static/"), url
         assert os.path.isfile(os.path.join(frontend, url[len("/static/"):])), url
+
+
+def test_env_example_parses_cleanly():
+    """Copying .env.example to .env must give empty values, never a comment glued onto a key."""
+    from dotenv import dotenv_values
+    values = dotenv_values(os.path.join(ROOT, ".env.example"))
+    assert values.get("GITHUB_CLIENT_SECRET") == ""
+    assert not any("#" in (v or "") for v in values.values()), "a comment was parsed as a value"

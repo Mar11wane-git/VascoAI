@@ -21,6 +21,12 @@ export async function consumeBetaFragment({ win = window, fetchImpl } = {}) {
   }
   if (!value) return 'rejected';
 
+  // The installed app opens start_url (with its install token) at every launch: once the PWA is already on
+  // for this browser, the token is not needed, so later launches skip the request and the extra reload.
+  if (kind === 'install' && win.document?.querySelector?.('meta[name="vasco-pwa"]')?.getAttribute('content') === 'on') {
+    return 'none';
+  }
+
   let body;
   if (kind === 'install') body = { install: value };
   else if (value === 'off') body = { off: true };

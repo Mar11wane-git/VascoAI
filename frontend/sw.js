@@ -3,7 +3,7 @@
  * load. It never touches /api/*, never caches a page (HTML), and never stores an error response.
  * BUILD_ID is replaced at build time (vite.config.js, stampServiceWorker) so each deploy gets a new cache.
  * Emergency: copy sw-killswitch.js over this file, build, deploy. */
-const BUILD_ID = '25ac3a160898';
+const BUILD_ID = '4fee617f5c60';
 const CACHE = 'vasco-static-' + BUILD_ID;
 const OFFLINE_URL = '/static/offline.html';
 const PRECACHE = [
