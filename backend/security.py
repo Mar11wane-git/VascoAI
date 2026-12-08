@@ -188,7 +188,7 @@ def client_ip(headers: Any, peer: Optional[str]) -> str:
 SECRET_ENV_KEYS = (
     "GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY",
     "POLLINATIONS_API_KEY", "GOOGLE_CLIENT_SECRET", "GITHUB_CLIENT_SECRET", "MYSQL_PASSWORD",
-    "DATABASE_URL", "POSTGRES_URL", "IMAGE_SIGNING_SECRET", "PWA_BETA_CODE", "PWA_BETA_SECRET",
+    "VASCO_DATABASE_URL", "DATABASE_URL", "POSTGRES_URL", "IMAGE_SIGNING_SECRET", "PWA_BETA_CODE", "PWA_BETA_SECRET",
 )
 _KEY_PARAM_RE = re.compile(r"([?&](?:key|api_key|apikey|access_token|token)=)[^&\s\"']+", re.I)
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{12,}", re.I)

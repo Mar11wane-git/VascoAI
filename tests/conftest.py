@@ -13,6 +13,8 @@ sys.path.insert(0, ROOT)
 # Must happen before `backend` is imported: load_dotenv() never overrides variables already set
 # (even set to ""), so these also mask whatever .env contains.
 PG_TEST_URL = os.getenv("VASCO_TEST_DATABASE_URL", "").strip()
+# VASCO_DATABASE_URL wins over DATABASE_URL in the app: blank it so a value in .env never reaches the tests.
+os.environ["VASCO_DATABASE_URL"] = ""
 if PG_TEST_URL:
     os.environ["DATABASE_URL"] = PG_TEST_URL
     os.environ["POSTGRES_URL"] = ""
