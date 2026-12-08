@@ -115,10 +115,19 @@ test('none_does_not_respond', () => {
 
 test('navigation_falls_back_to_offline_and_never_caches', async () => {
   const offline = { ok: true, status: 200, body: 'offline' };
-  const caches = fakeCaches({ 'vasco-static-x': { '/static/offline.html': offline } });
+  const foreign = { ok: true, status: 200, body: 'another app on this origin' };
+  const current = vm.runInContext('CACHE', loadWorker(SW_SOURCE).context);
+  // Another app's cache is listed first: the worker must still answer with Vasco's own copy.
+  const caches = fakeCaches({ other: { '/static/offline.html': foreign }, [current]: { '/static/offline.html': offline } });
   const failing = loadWorker(SW_SOURCE, { caches, fetchImpl: async () => { throw new TypeError('offline'); } });
   const ev1 = fire(failing.handlers, 'fetch', req('/', { mode: 'navigate' }));
   assert.equal(await ev1.p, offline);
+
+  // Only a foreign copy exists: it is never served; the network error goes to the browser.
+  const onlyForeign = fakeCaches({ other: { '/static/offline.html': foreign } });
+  const w = loadWorker(SW_SOURCE, { caches: onlyForeign, fetchImpl: async () => { throw new TypeError('offline'); } });
+  const ev0 = fire(w.handlers, 'fetch', req('/', { mode: 'navigate' }));
+  await assert.rejects(ev0.p, TypeError);
 
   const page = { ok: true, status: 200, body: 'page' };
   const online = loadWorker(SW_SOURCE, { caches, fetchImpl: async () => page });
@@ -189,8 +198,8 @@ test('install_precaches_and_skips_waiting', async () => {
   assert.equal(w.self.skipWaiting.calls.length, 1);
 });
 
-test('killswitch_clears_everything', async () => {
-  const caches = fakeCaches({ 'vasco-static-a': {}, other: {} });
+test('killswitch_clears_only_vasco_caches', async () => {
+  const caches = fakeCaches({ 'vasco-static-a': {}, 'vasco-static-b': {}, other: {} });
   const navigated = [];
   const clients = [
     { url: `${ORIGIN}/`, navigate: async (u) => navigated.push(u) },
@@ -203,7 +212,8 @@ test('killswitch_clears_everything', async () => {
   assert.equal(w.self.skipWaiting.calls.length, 1);
   const ev = fire(w.handlers, 'activate');
   await ev.w;
-  assert.deepEqual(caches.deleted.sort(), ['other', 'vasco-static-a']);
+  assert.deepEqual(caches.deleted.sort(), ['vasco-static-a', 'vasco-static-b']);
+  assert.ok(caches.store.has('other'), "another app's cache on the same origin is left alone");
   assert.equal(w.self.registration.unregister.calls.length, 1);
   assert.deepEqual(navigated, [`${ORIGIN}/`, `${ORIGIN}/?x=1`]);
 });

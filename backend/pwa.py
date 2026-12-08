@@ -86,7 +86,7 @@ def cookie_valid(value: str, now: Optional[int] = None) -> bool:
         version, expiry, sig = (value or "").split(".")
         if version != "v1" or not _secret():
             return False
-        if int(expiry) < _now(now):
+        if int(expiry) <= _now(now):
             return False
         return hmac.compare_digest(sig.encode(), _sign(f"beta|v1|{expiry}").encode())
     except (ValueError, UnicodeEncodeError):
@@ -104,7 +104,7 @@ def install_token_valid(token: str, now: Optional[int] = None) -> bool:
         exp, nonce, sig = (token or "").split(".")
         if not nonce or not _secret():
             return False
-        if int(exp) < _now(now):
+        if int(exp) <= _now(now):
             return False
         return hmac.compare_digest(sig.encode(), _sign(f"install|{exp}|{nonce}").encode())
     except (ValueError, UnicodeEncodeError):

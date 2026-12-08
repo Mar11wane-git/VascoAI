@@ -47,7 +47,8 @@ async function navigate(request) {
   try {
     return await fetch(request);
   } catch (err) {
-    const offline = await caches.match(OFFLINE_URL);
+    // Vasco's own cache only: never a page another app on this origin may have stored under the same URL.
+    const offline = await (await caches.open(CACHE)).match(OFFLINE_URL);
     if (offline) return offline;
     throw err;
   }

@@ -9,7 +9,8 @@ self.addEventListener('install', () => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((names) => Promise.all(names.map((n) => caches.delete(n))))
+      // Vasco's caches only (the vasco- namespace): anything else on this origin is left alone.
+      .then((names) => Promise.all(names.filter((n) => n.startsWith('vasco-')).map((n) => caches.delete(n))))
       .then(() => self.registration.unregister())
       .then(() => self.clients.matchAll({ type: 'window' }))
       .then((clients) => Promise.all(clients.map((client) => client.navigate(client.url)))),

@@ -60,6 +60,8 @@ def test_cookie_roundtrip_and_expiry(pwa_env):
     value = pwa.make_cookie_value(now=1000)
     assert value.startswith("v1.")
     assert pwa.cookie_valid(value, now=1000)
+    assert pwa.cookie_valid(value, now=1000 + 90 * 86400 - 1)
+    assert not pwa.cookie_valid(value, now=1000 + 90 * 86400)  # the expiry second itself is already expired
     assert not pwa.cookie_valid(value, now=1000 + 90 * 86400 + 1)
     flipped = value[:-1] + ("A" if value[-1] != "A" else "B")
     assert not pwa.cookie_valid(flipped, now=1000)
@@ -82,6 +84,7 @@ def test_install_token_valid_for_24h(pwa_env):
     token = pwa.make_install_token(now=now)
     assert pwa.install_token_valid(token, now=now)
     assert pwa.install_token_valid(token, now=now + 24 * 3600 - 1)
+    assert not pwa.install_token_valid(token, now=now + 24 * 3600)  # the expiry second itself is already expired
     assert not pwa.install_token_valid(token, now=now + 24 * 3600 + 1)
     exp, nonce, sig = token.split(".")
     tampered = ".".join([exp, nonce[:-1] + ("A" if nonce[-1] != "A" else "B"), sig])

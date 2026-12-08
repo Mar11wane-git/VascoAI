@@ -3,7 +3,7 @@
  * load. It never touches /api/*, never caches a page (HTML), and never stores an error response.
  * BUILD_ID is replaced at build time (vite.config.js, stampServiceWorker) so each deploy gets a new cache.
  * Emergency: copy sw-killswitch.js over this file, build, deploy. */
-const BUILD_ID = '4fee617f5c60';
+const BUILD_ID = '0faf5b1b5f22';
 const CACHE = 'vasco-static-' + BUILD_ID;
 const OFFLINE_URL = '/static/offline.html';
 const PRECACHE = [
@@ -47,7 +47,8 @@ async function navigate(request) {
   try {
     return await fetch(request);
   } catch (err) {
-    const offline = await caches.match(OFFLINE_URL);
+    // Vasco's own cache only: never a page another app on this origin may have stored under the same URL.
+    const offline = await (await caches.open(CACHE)).match(OFFLINE_URL);
     if (offline) return offline;
     throw err;
   }
