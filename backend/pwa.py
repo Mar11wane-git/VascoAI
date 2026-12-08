@@ -118,3 +118,63 @@ def enabled_for(cookies: Mapping[str, str]) -> bool:
     if mode == "testers":
         return cookie_valid(cookies.get(COOKIE_NAME, ""))
     return False
+
+
+# ----------------------------- Page head and manifest -----------------------------
+# (CSS width, CSS height, device pixel ratio) of the iPhones that get a launch screen.
+STARTUP_IMAGES = [(390, 844, 3), (375, 812, 3), (393, 852, 3), (430, 932, 3), (375, 667, 2)]
+ICONS = [
+    {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png"},
+    {"src": "/static/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+]
+APPLE_TOUCH_ICON = "/static/icons/apple-touch-icon.png"
+THEME = "#06060b"
+
+
+def _splash_url(w: int, h: int, dpr: int) -> str:
+    return f"/static/icons/splash-{w * dpr}x{h * dpr}.png"
+
+
+def head_tags() -> list:
+    tags = [
+        '<link rel="manifest" href="/manifest.webmanifest">',
+        f'<link rel="apple-touch-icon" href="{APPLE_TOUCH_ICON}">',
+        '<meta name="apple-mobile-web-app-capable" content="yes">',
+        '<meta name="mobile-web-app-capable" content="yes">',
+        '<meta name="apple-mobile-web-app-title" content="Vasco">',
+        # "black" until Phase 3 adds the safe areas (then black-translucent).
+        '<meta name="apple-mobile-web-app-status-bar-style" content="black">',
+    ]
+    for w, h, dpr in STARTUP_IMAGES:
+        media = (f"(device-width: {w}px) and (device-height: {h}px) and (-webkit-device-pixel-ratio: {dpr}) "
+                 f"and (orientation: portrait)")
+        tags.append(f'<link rel="apple-touch-startup-image" media="{media}" href="{_splash_url(w, h, dpr)}">')
+    return tags
+
+
+def inject_head(html: str, enabled: bool) -> str:
+    """The flag meta always; the PWA tags only when the PWA is on for this request."""
+    index = html.find("</head>")
+    if index < 0:
+        return html
+    block = f'<meta name="vasco-pwa" content="{"on" if enabled else "off"}">'
+    if enabled:
+        block += "".join(head_tags())
+    return html[:index] + block + html[index:]
+
+
+def manifest(mode: str) -> dict:
+    start = "/?source=pwa"
+    if mode == "testers":  # the installed iOS app may not share Safari's cookies: it opts in on first launch
+        start += f"#pwa-install={make_install_token()}"
+    return {
+        "id": "/", "start_url": start, "scope": "/", "display": "standalone",
+        "name": "Vasco AI", "short_name": "Vasco", "lang": "fr",
+        "background_color": THEME, "theme_color": THEME,
+        "icons": [dict(icon) for icon in ICONS],
+    }
+
+
+def asset_urls() -> list:
+    return [APPLE_TOUCH_ICON] + [_splash_url(*s) for s in STARTUP_IMAGES] + [i["src"] for i in ICONS]

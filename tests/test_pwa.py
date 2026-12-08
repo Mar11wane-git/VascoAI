@@ -105,3 +105,159 @@ def test_enabled_for(pwa_env):
 def test_secrets_are_redacted(pwa_env):
     out = security.redact(f"a {CODE} b {SECRET}")
     assert CODE not in out and SECRET not in out
+
+
+# ----------------------------- HTTP surface -----------------------------
+import json  # noqa: E402
+import os  # noqa: E402
+import time  # noqa: E402
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INDEX = os.path.join(ROOT, "frontend", "index.html")
+VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1.0" />'
+GENERIC = "Lien de test invalide ou expiré."
+
+
+@pytest.fixture
+def client():
+    from backend.main import app
+    security.reset("pwa-beta", "testclient", 600)
+    with TestClient(app) as c:
+        yield c
+    security.reset("pwa-beta", "testclient", 600)
+
+
+def _opt_in(client):
+    r = client.post("/api/pwa/beta", json={"code": CODE})
+    assert r.status_code == 200 and r.json() == {"status": "on"}
+    return r
+
+
+def test_flag_off_html_only_gains_the_off_meta(client, monkeypatch):
+    monkeypatch.setenv("PWA_ROLLOUT", "off")
+    original = open(INDEX, encoding="utf-8").read()
+    r = client.get("/")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    expected = original.replace("</head>", '<meta name="vasco-pwa" content="off"></head>', 1)
+    assert r.text == expected
+    for absent in ("manifest", "apple-mobile-web-app", "viewport-fit"):
+        assert absent not in r.text
+
+
+def test_index_without_cookie_in_testers_mode_is_off(client, pwa_env):
+    r = client.get("/")
+    assert 'name="vasco-pwa" content="off"' in r.text and "manifest" not in r.text
+
+
+def test_index_with_cookie_is_on(client, pwa_env):
+    _opt_in(client)
+    r = client.get("/")
+    assert 'name="vasco-pwa" content="on"' in r.text
+    for tag in pwa.head_tags():
+        assert tag in r.text
+    assert VIEWPORT in r.text and "viewport-fit" not in r.text
+
+
+def test_inject_head_edge_cases():
+    assert pwa.inject_head("<html><body>x</body></html>", True) == "<html><body>x</body></html>"
+    out = pwa.inject_head("<head></head><template><head></head></template>", False)
+    assert out == '<head><meta name="vasco-pwa" content="off"></head><template><head></head></template>'
+
+
+def test_query_string_never_sets_cookie(client, pwa_env):
+    for query in (f"pwa-beta={CODE}", f"pwa-install={pwa.make_install_token()}"):
+        r = client.get(f"/?{query}")
+        assert r.status_code == 200 and "set-cookie" not in r.headers
+
+
+def test_wrong_code_and_off_mode_are_generic_400(client, pwa_env):
+    expired = pwa.make_install_token(now=int(time.time()) - 25 * 3600)
+    details = []
+    for body in ({"code": "nope" * 10}, {"install": expired}, {}):
+        r = client.post("/api/pwa/beta", json=body)
+        assert r.status_code == 400 and "set-cookie" not in r.headers
+        details.append(r.json()["detail"])
+    pwa_env.setenv("PWA_ROLLOUT", "off")
+    r = client.post("/api/pwa/beta", json={"code": CODE})
+    assert r.status_code == 400 and "set-cookie" not in r.headers
+    details.append(r.json()["detail"])
+    assert set(details) == {GENERIC}
+    assert client.post("/api/pwa/beta", json={"code": "x" * 201}).status_code == 422
+
+
+def test_install_token_sets_cookie(client, pwa_env):
+    r = client.post("/api/pwa/beta", json={"install": pwa.make_install_token()})
+    assert r.status_code == 200 and r.json() == {"status": "on"}
+    set_cookie = r.headers["set-cookie"].lower()
+    assert f"{pwa.COOKIE_NAME}=v1." in set_cookie and "httponly" in set_cookie and "samesite=lax" in set_cookie
+    assert f"max-age={pwa.COOKIE_MAX_AGE}" in set_cookie
+
+
+def test_beta_off_clears_cookie(client, pwa_env):
+    _opt_in(client)
+    assert 'content="on"' in client.get("/").text
+    r = client.post("/api/pwa/beta", json={"off": True})
+    assert r.status_code == 200 and r.json() == {"status": "off"}
+    assert 'content="off"' in client.get("/").text
+
+
+def test_beta_rate_limit(client, pwa_env):
+    for _ in range(10):
+        assert client.post("/api/pwa/beta", json={"code": "wrong"}).status_code == 400
+    assert client.post("/api/pwa/beta", json={"code": CODE}).status_code == 429
+
+
+def test_manifest_gated_and_shaped(client, pwa_env):
+    assert client.get("/manifest.webmanifest").status_code == 404  # testers, no cookie
+    pwa_env.setenv("PWA_ROLLOUT", "off")
+    assert client.get("/manifest.webmanifest").status_code == 404
+    pwa_env.setenv("PWA_ROLLOUT", "testers")
+    _opt_in(client)
+    r = client.get("/manifest.webmanifest")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("application/manifest+json")
+    assert r.headers["cache-control"] == "no-cache"
+    assert CODE not in r.text
+    m = json.loads(r.text)
+    start = m.pop("start_url")
+    assert start.startswith("/?source=pwa#pwa-install=")
+    assert pwa.install_token_valid(start.split("#pwa-install=", 1)[1])
+    assert m == {
+        "id": "/", "scope": "/", "display": "standalone", "name": "Vasco AI", "short_name": "Vasco", "lang": "fr",
+        "background_color": "#06060b", "theme_color": "#06060b",
+        "icons": [
+            {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+            {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png"},
+            {"src": "/static/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png",
+             "purpose": "maskable"},
+        ],
+    }
+    pwa_env.setenv("PWA_ROLLOUT", "on")
+    assert client.get("/manifest.webmanifest").json()["start_url"] == "/?source=pwa"
+
+
+def test_sw_route(client, monkeypatch, tmp_path):
+    from backend import main
+    monkeypatch.setenv("PWA_ROLLOUT", "off")
+    monkeypatch.setattr(main, "FRONTEND_SW", str(tmp_path / "missing.js"))
+    assert client.get("/sw.js").status_code == 404
+    sw = tmp_path / "sw.js"
+    sw.write_text("self.x = 1;", encoding="utf-8")
+    monkeypatch.setattr(main, "FRONTEND_SW", str(sw))
+    r = client.get("/sw.js")
+    assert r.status_code == 200 and r.text == "self.x = 1;"
+    assert r.headers["content-type"].startswith("application/javascript")
+    assert r.headers["cache-control"] == "no-cache"
+
+
+def test_asset_urls_cover_tags_and_manifest():
+    urls = pwa.asset_urls()
+    assert "/static/icons/apple-touch-icon.png" in urls
+    assert [u for u in urls if "splash-" in u] == [
+        "/static/icons/splash-1170x2532.png", "/static/icons/splash-1125x2436.png",
+        "/static/icons/splash-1179x2556.png", "/static/icons/splash-1290x2796.png",
+        "/static/icons/splash-750x1334.png",
+    ]
+    assert {i["src"] for i in pwa.manifest("on")["icons"]} <= set(urls)
