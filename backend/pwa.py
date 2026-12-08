@@ -138,7 +138,8 @@ def _splash_url(w: int, h: int, dpr: int) -> str:
 
 def head_tags() -> list:
     tags = [
-        '<link rel="manifest" href="/manifest.webmanifest">',
+        # use-credentials: browsers fetch the manifest without cookies otherwise, and it is gated by the tester cookie.
+        '<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">',
         f'<link rel="apple-touch-icon" href="{APPLE_TOUCH_ICON}">',
         '<meta name="apple-mobile-web-app-capable" content="yes">',
         '<meta name="mobile-web-app-capable" content="yes">',

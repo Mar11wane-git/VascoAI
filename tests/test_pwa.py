@@ -333,3 +333,10 @@ def test_env_example_parses_cleanly():
     values = dotenv_values(os.path.join(ROOT, ".env.example"))
     assert values.get("GITHUB_CLIENT_SECRET") == ""
     assert not any("#" in (v or "") for v in values.values()), "a comment was parsed as a value"
+
+
+def test_manifest_link_sends_the_tester_cookie():
+    """Browsers fetch <link rel="manifest"> without cookies unless crossorigin="use-credentials"; the manifest
+    is gated by the tester cookie, so without it a tester's browser gets a 404 and cannot install the app."""
+    tags = pwa.head_tags()
+    assert '<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">' in tags
