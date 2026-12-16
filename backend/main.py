@@ -19,7 +19,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response, RedirectResponse, HTMLResponse, StreamingResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.datastructures import MutableHeaders
 
 from backend.file_processor import normalize_attachments, process_uploaded_file
@@ -53,7 +53,7 @@ from backend.auth import (
 from backend import security
 from backend.security import RateLimited
 from backend.agent import runs as agent_runs
-from backend import hosting, maintenance, migrations, monitoring, storage, videos
+from backend import hosting, maintenance, migrations, monitoring, pwa, storage, videos
 from backend.observability import RequestLogMiddleware, log_event, setup_logging
 
 setup_logging()
@@ -216,6 +216,7 @@ app.add_middleware(DeadlineMiddleware, seconds=hosting.REQUEST_TIMEOUT_S)
 app.add_middleware(RequestLogMiddleware)  # outermost: logs every /api request, even refused ones
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
+FRONTEND_SW = os.path.join(FRONTEND_DIR, "sw.js")  # served at /sw.js so that its scope is the whole site
 
 DB_UNAVAILABLE = "Base de données indisponible pour le moment. Réessayez dans un instant."
 
@@ -1376,14 +1377,54 @@ async def favicon():
     return FileResponse(os.path.join(FRONTEND_DIR, "favicon.svg"), media_type="image/svg+xml")
 
 
+# ----------------------------- Installable app (PWA), testers first -----------------------------
+PWA_BETA_REJECTED = "Lien de test invalide ou expiré."
+
+
+class PwaBetaRequest(BaseModel):
+    """The invite code or install token travels here, in a POST body: never in a URL (request logs keep those)."""
+    code: str = Field("", max_length=200)
+    install: str = Field("", max_length=300)
+    off: bool = False
+
+
+@app.post("/api/pwa/beta", dependencies=[Depends(ip_rate_limit("pwa-beta", 10, 600))])
+def api_pwa_beta(req: PwaBetaRequest, request: Request, response: Response):
+    if req.off:
+        response.delete_cookie(pwa.COOKIE_NAME, path="/", httponly=True, secure=_is_https(request), samesite="lax")
+        return {"status": "off"}
+    if pwa.rollout_mode() == "off":
+        raise HTTPException(status_code=400, detail=PWA_BETA_REJECTED)
+    if not ((req.code and pwa.code_matches(req.code)) or (req.install and pwa.install_token_valid(req.install))):
+        raise HTTPException(status_code=400, detail=PWA_BETA_REJECTED)
+    response.set_cookie(pwa.COOKIE_NAME, pwa.make_cookie_value(), max_age=pwa.COOKIE_MAX_AGE, path="/",
+                        httponly=True, secure=_is_https(request), samesite="lax")
+    return {"status": "on"}
+
+
+@app.get("/manifest.webmanifest", include_in_schema=False)
+async def pwa_manifest(request: Request):
+    if not pwa.enabled_for(request.cookies):
+        raise HTTPException(status_code=404, detail="Not Found")
+    return JSONResponse(pwa.manifest(pwa.rollout_mode()), media_type="application/manifest+json",
+                        headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    if not os.path.isfile(FRONTEND_SW):
+        raise HTTPException(status_code=404, detail="Not Found")
+    return FileResponse(FRONTEND_SW, media_type="application/javascript", headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/")
-async def serve_index():
+async def serve_index(request: Request):
     index_path = os.path.join(FRONTEND_DIR, "index.html")
     if os.path.exists(index_path):
         # No ETag/Last-Modified: on Vercel every file has the same mtime and a rebuilt index.html often
         # has the same size, so FileResponse's ETag never changes and browsers keep a stale page (304)
         # that points to deleted /static/assets/index-*.js bundles.
         with open(index_path, encoding="utf-8") as f:
-            html = f.read()
+            html = pwa.inject_head(f.read(), pwa.enabled_for(request.cookies))
         return HTMLResponse(html, headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
     return {"message": "Vasco AI Backend is running."}

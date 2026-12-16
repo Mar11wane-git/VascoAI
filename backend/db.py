@@ -38,10 +38,12 @@ DRIVER_ERRORS: tuple = (pymysql.MySQLError,) + ((psycopg.Error,) if psycopg else
 
 
 def _pg_url() -> str:
-    """A PostgreSQL URL from DATABASE_URL / POSTGRES_URL, unless MySQL is configured explicitly."""
+    """A PostgreSQL URL from VASCO_DATABASE_URL / DATABASE_URL / POSTGRES_URL, unless MySQL is configured explicitly.
+    VASCO_DATABASE_URL comes first so one environment (e.g. Vercel Preview) can use its own database without
+    touching DATABASE_URL / POSTGRES_URL, which a hosting integration manages for every environment."""
     if (os.getenv("MYSQL_URL") or os.getenv("MYSQL_HOST") or "").strip():
         return ""
-    for name in ("DATABASE_URL", "POSTGRES_URL"):
+    for name in ("VASCO_DATABASE_URL", "DATABASE_URL", "POSTGRES_URL"):
         url = (os.getenv(name) or "").strip()
         if url.startswith(("postgres://", "postgresql://")):
             return url

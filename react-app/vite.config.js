@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import crypto from 'crypto';
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
@@ -54,8 +55,32 @@ function autoStartFastApiBackend() {
   };
 }
 
+/** After `vite build`: stamps frontend/sw.js with the first 12 hex characters of the SHA-256 of
+ * frontend/index.html, the worker's own source and frontend/offline.html, so any change to the page, the
+ * worker or the offline page gets a fresh worker cache, and identical builds give identical workers. */
+function stampServiceWorker() {
+  return {
+    name: 'vasco-stamp-service-worker',
+    apply: 'build',
+    closeBundle() {
+      const outDir = path.resolve(here, '../frontend');
+      const swPath = path.join(outDir, 'sw.js');
+      if (!fs.existsSync(swPath)) return;
+      // Line endings removed first: a Windows build and a Linux build of the same commit get the same id.
+      const lf = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '').replace(/\r/g, '');
+      const source = fs.readFileSync(swPath, 'utf8');
+      const buildId = crypto.createHash('sha256')
+        .update(lf(path.join(outDir, 'index.html')))
+        .update(source.replace(/\r/g, ''))
+        .update(lf(path.join(outDir, 'offline.html')))
+        .digest('hex').slice(0, 12);
+      fs.writeFileSync(swPath, source.replaceAll('__VASCO_BUILD_ID__', buildId));
+    },
+  };
+}
+
 export default defineConfig(({ command }) => ({
-  plugins: [react(), autoStartFastApiBackend()],
+  plugins: [react(), autoStartFastApiBackend(), stampServiceWorker()],
   base: command === 'build' ? '/static/' : '/',
   build: {
     outDir: path.resolve(here, '../frontend'),

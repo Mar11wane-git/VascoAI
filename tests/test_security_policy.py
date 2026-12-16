@@ -27,6 +27,8 @@ PUBLIC = {
     ("GET", "/api/auth/google/login"), ("GET", "/api/auth/google/callback"),
     ("GET", "/api/auth/github/login"), ("GET", "/api/auth/github/callback"),
     ("POST", "/api/auth/github/device/start"), ("POST", "/api/auth/github/device/poll"),
+    ("GET", "/sw.js"), ("GET", "/manifest.webmanifest"),       # PWA files the browser fetches without a session
+    ("POST", "/api/pwa/beta"),                                 # tester invite link, opened before sign-in (signed, rate-limited)
 }
 
 
