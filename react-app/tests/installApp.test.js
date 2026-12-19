@@ -11,6 +11,7 @@ import {
   getInstallPrompt,
   installTarget,
   qrUrl,
+  sheetKeyHandler,
   shouldShowBanner,
 } from '../src/lib/installApp.js';
 
@@ -24,6 +25,10 @@ const UA = {
   iphoneEdge: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 EdgiOS/124.2478.71 Mobile/15E148 Safari/605.1.15',
   iphoneFacebook: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/460.0.0.36.106;FBBV/577777777]',
   iphoneInstagram: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 330.0.3.31.104 (iPhone14,5; iOS 17_4; fr_FR; fr; scale=3.00; 1170x2532; 600000000)',
+  iphoneTikTok: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 musical_ly_34.1.0 JsSdk/2.0 NetType/WIFI Channel/App Store ByteLocale/fr Region/MA BytedanceWebview/d8a21c6',
+  iphoneLinkedIn: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [LinkedInApp]/9.29.8620',
+  iphoneSnapchat: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Snapchat/12.80.0.31 (like Safari/8617.2.4.10.8, panda)',
+  iphoneUnknownWebView: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
   iphoneGoogleApp: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) GSA/312.0.623188107 Mobile/15E148 Safari/604.1',
   android: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36',
   androidTab: 'Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
@@ -73,7 +78,8 @@ test('iPhone Safari and iPad desktop mode → ios-safari', () => {
 });
 
 test('iOS Chrome / Firefox / Edge and in-app browsers → ios-other', () => {
-  for (const ua of ['iphoneChrome', 'iphoneFirefox', 'iphoneEdge', 'iphoneFacebook', 'iphoneInstagram', 'iphoneGoogleApp']) {
+  for (const ua of ['iphoneChrome', 'iphoneFirefox', 'iphoneEdge', 'iphoneFacebook', 'iphoneInstagram', 'iphoneGoogleApp',
+    'iphoneTikTok', 'iphoneLinkedIn', 'iphoneSnapchat', 'iphoneUnknownWebView']) {
     assert.equal(target(env(UA[ua], 'iPhone', 5)), 'ios-other', ua);
   }
 });
@@ -219,4 +225,35 @@ test('createInstallPrompt without a window is inert', async () => {
   const p = createInstallPrompt(null);
   assert.equal(p.available(), false);
   assert.equal(await p.prompt(), 'unavailable');
+});
+
+// ------------------------------------------------------------------ Escape in the sheet
+
+test('Escape closes the sheet and does not reach the app (which would stop the answer)', () => {
+  const dom = new JSDOM('<body><button>x</button></body>');
+  const { window } = dom;
+  let appSawUnprevented = 0;
+  // The app's own listener (App.jsx) stops generation on an Escape that nobody prevented. It is
+  // registered first, in the bubble phase.
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.defaultPrevented) appSawUnprevented += 1;
+  });
+  let closed = 0;
+  const handler = sheetKeyHandler(() => { closed += 1; });
+  window.addEventListener('keydown', handler, { capture: true });
+  window.document.querySelector('button').dispatchEvent(
+    new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+  );
+  assert.equal(closed, 1);
+  assert.equal(appSawUnprevented, 0);
+});
+
+test('other keys pass through the sheet handler untouched', () => {
+  const dom = new JSDOM('<body></body>');
+  let closed = 0;
+  const handler = sheetKeyHandler(() => { closed += 1; });
+  const e = new dom.window.KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
+  handler(e);
+  assert.equal(closed, 0);
+  assert.equal(e.defaultPrevented, false);
 });

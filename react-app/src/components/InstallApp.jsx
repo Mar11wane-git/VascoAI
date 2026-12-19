@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Check, Copy, MoreHorizontal, MoreVertical, PlusSquare, Share, Smartphone, X } from 'lucide-react';
-import { currentInstallTarget, dismissBanner, getInstallPrompt, qrUrl, shouldShowBanner } from '../lib/installApp.js';
+import { currentInstallTarget, dismissBanner, getInstallPrompt, qrUrl, sheetKeyHandler, shouldShowBanner } from '../lib/installApp.js';
 import { qrPath } from '../lib/qr.js';
 
 // ------------------------------------------------------------------ shared state
@@ -183,7 +183,19 @@ function QrCode() {
 }
 
 const SHEETS = {
-  'ios-safari': { title: 'Installer sur iPhone', body: () => <IosSafariSteps />, arrow: true },
+  'ios-safari': {
+    title: 'Installer sur iPhone',
+    body: () => (
+      <>
+        <IosSafariSteps />
+        <details className="install-fallback">
+          <summary>Pas de bouton Partager ? Ouvrez Vasco dans Safari</summary>
+          <CopyAddress />
+        </details>
+      </>
+    ),
+    arrow: true,
+  },
   'ios-other': {
     title: 'Ouvrez Vasco dans Safari',
     body: () => (
@@ -214,11 +226,10 @@ export function InstallSheetHost() {
   useEffect(() => {
     if (!def) return undefined;
     closeRef.current?.focus();
-    const onKey = (e) => {
-      if (e.key === 'Escape') setSheet(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    // Capture phase + preventDefault: the app's own Escape (which stops the answer being written) skips it.
+    const onKey = sheetKeyHandler(() => setSheet(null));
+    window.addEventListener('keydown', onKey, { capture: true });
+    return () => window.removeEventListener('keydown', onKey, { capture: true });
   }, [def]);
 
   return (

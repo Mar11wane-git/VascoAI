@@ -219,6 +219,19 @@
   box-shadow: 0 0 0 6px rgba(139, 92, 246, 0.25), 0 20px 40px -20px rgba(0, 0, 0, 0.7);
 }
 
+.install-fallback {
+  margin-top: 12px;
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+.install-fallback summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+.install-fallback .install-copy { margin-top: 4px; }
+
 /* The arrow under the iPhone sheet points at Safari's toolbar. */
 .install-arrow {
   display: flex;

@@ -6,14 +6,20 @@ import { isStandalone, platformOf, readFlag } from './pwa.js';
 export const BANNER_KEY = 'vasco_install_banner_dismissed';
 
 // iOS browsers that are not Safari (Chrome, Firefox, Edge, Opera) and in-app views (Facebook, Instagram,
-// the Google app, LINE): none of them can add a site to the home screen, so they get « open in Safari ».
-const IOS_NOT_SAFARI = /CriOS|FxiOS|EdgiOS|OPiOS|FBAN|FBAV|Instagram|GSA\/|Line\//;
+// the Google app, LINE, TikTok, Snapchat, LinkedIn): they get « open in Safari ». Real Safari (iPad desktop
+// mode included) always has a `Safari/` token, which most in-app web views lack, so an unknown app's view
+// also gets « open in Safari ».
+const IOS_NOT_SAFARI = /CriOS|FxiOS|EdgiOS|OPiOS|FBAN|FBAV|Instagram|GSA\/|Line\/|musical_ly|BytedanceWebview|Snapchat|LinkedInApp/;
+const SAFARI_TOKEN = /Safari\//;
 
 /** 'none' | 'ios-safari' | 'ios-other' | 'android' | 'desktop' */
 export function installTarget({ flag, env, standalone }) {
   if (flag !== 'on' || standalone) return 'none';
   const platform = platformOf(env || {});
-  if (platform === 'ios') return IOS_NOT_SAFARI.test(env?.userAgent || '') ? 'ios-other' : 'ios-safari';
+  if (platform === 'ios') {
+    const ua = env?.userAgent || '';
+    return IOS_NOT_SAFARI.test(ua) || !SAFARI_TOKEN.test(ua) ? 'ios-other' : 'ios-safari';
+  }
   if (platform === 'android') return 'android';
   return 'desktop';
 }
@@ -118,4 +124,16 @@ export function captureInstallPrompt(win = typeof window === 'undefined' ? null 
 
 export function getInstallPrompt() {
   return singleton;
+}
+
+/**
+ * Keydown listener for an open install sheet: Escape closes it and is marked as handled, so the app's
+ * own Escape (which stops the answer being written) ignores it. Register it with { capture: true }.
+ */
+export function sheetKeyHandler(close) {
+  return (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    close();
+  };
 }
