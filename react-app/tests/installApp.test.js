@@ -4,8 +4,11 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import {
   BANNER_KEY,
+  captureInstallPrompt,
+  createInstallPrompt,
   currentInstallTarget,
   dismissBanner,
+  getInstallPrompt,
   installTarget,
   qrUrl,
   shouldShowBanner,
@@ -129,4 +132,91 @@ test('currentInstallTarget reads the page and never throws', () => {
   assert.doesNotThrow(() => currentInstallTarget(broken.window, broken.window.document));
   assert.doesNotThrow(() => currentInstallTarget(null, null));
   assert.equal(currentInstallTarget(null, null), 'none');
+});
+
+// ------------------------------------------------------------------ Chrome's saved install prompt
+
+function promptEvent(outcome = 'accepted') {
+  const event = new Event('beforeinstallprompt', { cancelable: true });
+  event.prompted = 0;
+  event.prompt = async () => { event.prompted += 1; };
+  event.userChoice = Promise.resolve({ outcome, platform: 'web' });
+  return event;
+}
+
+test('prompt_saved_then_used_once', async () => {
+  const win = new EventTarget();
+  const p = createInstallPrompt(win);
+  assert.equal(p.available(), false);
+  const event = promptEvent('accepted');
+  win.dispatchEvent(event);
+  assert.equal(p.available(), true);
+  assert.equal(await p.prompt(), 'accepted');
+  assert.equal(event.prompted, 1);
+  assert.equal(p.available(), false);
+  assert.equal(await p.prompt(), 'unavailable');
+  assert.equal(event.prompted, 1);
+});
+
+test('prompt_dismissed_is_reported_and_dropped', async () => {
+  const win = new EventTarget();
+  const p = createInstallPrompt(win);
+  win.dispatchEvent(promptEvent('dismissed'));
+  assert.equal(await p.prompt(), 'dismissed');
+  assert.equal(p.available(), false);
+});
+
+test('prevent_default_called', () => {
+  const win = new EventTarget();
+  createInstallPrompt(win);
+  const event = promptEvent();
+  win.dispatchEvent(event);
+  assert.equal(event.defaultPrevented, true);
+});
+
+test('appinstalled_clears_and_notifies', () => {
+  const win = new EventTarget();
+  const p = createInstallPrompt(win);
+  let calls = 0;
+  p.subscribe(() => { calls += 1; });
+  win.dispatchEvent(promptEvent());
+  assert.equal(calls, 1);
+  win.dispatchEvent(new Event('appinstalled'));
+  assert.equal(calls, 2);
+  assert.equal(p.available(), false);
+  assert.equal(p.installed(), true);
+});
+
+test('unsubscribe_stops_notifications', () => {
+  const win = new EventTarget();
+  const p = createInstallPrompt(win);
+  let calls = 0;
+  const stop = p.subscribe(() => { calls += 1; });
+  stop();
+  win.dispatchEvent(promptEvent());
+  assert.equal(calls, 0);
+});
+
+test('a prompt that throws resolves unavailable and is dropped', async () => {
+  const win = new EventTarget();
+  const p = createInstallPrompt(win);
+  const event = promptEvent();
+  event.prompt = async () => { throw new Error('NotAllowedError'); };
+  win.dispatchEvent(event);
+  assert.equal(await p.prompt(), 'unavailable');
+  assert.equal(p.available(), false);
+});
+
+test('capture_twice_returns_same_object', () => {
+  const win = new EventTarget();
+  const a = captureInstallPrompt(win);
+  const b = captureInstallPrompt(win);
+  assert.equal(a, b);
+  assert.equal(getInstallPrompt(), a);
+});
+
+test('createInstallPrompt without a window is inert', async () => {
+  const p = createInstallPrompt(null);
+  assert.equal(p.available(), false);
+  assert.equal(await p.prompt(), 'unavailable');
 });

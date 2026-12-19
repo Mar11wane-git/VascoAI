@@ -53,3 +53,69 @@ export function dismissBanner(storage) {
 export function qrUrl(location) {
   return `${location.origin}/`;
 }
+
+// ------------------------------------------------------------------ Chrome's saved install prompt
+// Chrome (Android) fires `beforeinstallprompt` once the site is installable. Kept here, it lets the
+// « Télécharger l'app » entry install in one tap. An event can be prompted once, then it is dropped.
+
+/** { available(), installed(), prompt() -> 'accepted' | 'dismissed' | 'unavailable', subscribe(cb) -> unsubscribe } */
+export function createInstallPrompt(win) {
+  let saved = null;
+  let done = false;
+  const listeners = new Set();
+  const notify = () => listeners.forEach((cb) => {
+    try {
+      cb();
+    } catch (_) {
+      /* a listener's error must not stop the others */
+    }
+  });
+
+  if (win && typeof win.addEventListener === 'function') {
+    win.addEventListener('beforeinstallprompt', (event) => {
+      event.preventDefault();
+      saved = event;
+      notify();
+    });
+    win.addEventListener('appinstalled', () => {
+      saved = null;
+      done = true;
+      notify();
+    });
+  }
+
+  return {
+    available: () => saved !== null,
+    installed: () => done,
+    async prompt() {
+      const event = saved;
+      if (!event) return 'unavailable';
+      saved = null;
+      try {
+        await event.prompt();
+        const choice = await event.userChoice;
+        return choice?.outcome === 'accepted' ? 'accepted' : 'dismissed';
+      } catch (_) {
+        return 'unavailable';
+      } finally {
+        notify();
+      }
+    },
+    subscribe(cb) {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+  };
+}
+
+let singleton = null;
+
+/** Called once at startup (main.jsx), before React mounts: Chrome may fire the event early. */
+export function captureInstallPrompt(win = typeof window === 'undefined' ? null : window) {
+  if (!singleton) singleton = createInstallPrompt(win);
+  return singleton;
+}
+
+export function getInstallPrompt() {
+  return singleton;
+}
