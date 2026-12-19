@@ -13,6 +13,7 @@ import './modern.css';
 import './profile.css';
 import './design.css';
 import './voice.css';
+import './install.css';
 
 // First: a tester invite link (#pwa-beta=… / #pwa-install=…) leaves the address bar at once.
 consumeBetaFragment();

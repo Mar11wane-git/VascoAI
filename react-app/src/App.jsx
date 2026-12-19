@@ -9,6 +9,7 @@ import AuthPage from './components/AuthPage.jsx';
 import VoiceModeOverlay, { primeVoiceAudio } from './components/VoiceModeOverlay.jsx';
 import AgentMessage from './components/AgentMessage.jsx';
 import VascoLogo from './components/VascoLogo.jsx';
+import { InstallAppEntry, InstallBanner, InstallSheetHost } from './components/InstallApp.jsx';
 const ProfilePage = lazy(() => import('./components/profile/ProfilePage.jsx'));
 import { apiFetch, streamAgent } from './lib/api.js';
 import { CODE_ACTION_NONCE, withPreviewCsp } from './lib/markdown.js';
@@ -932,6 +933,7 @@ export default function App() {
 
         {/* Sidebar Footer with Authenticated User Profile & Logout */}
         <div className="sidebar-footer">
+          <InstallAppEntry />
           <button className="footer-btn" onClick={() => setKeysModalOpen(true)}>
             <span className="footer-btn-icon"><KeyRound size={16} /></span>
             <div className="footer-btn-text">
@@ -1054,6 +1056,7 @@ export default function App() {
             </button>
           </div>
         </header>
+        <InstallBanner />
 
         {!online && (
           <div className="offline-banner" role="status">
@@ -1729,6 +1732,8 @@ export default function App() {
           <img id="lightbox-img" src={lightboxSrc} alt="Aperçu" />
         </div>
       )}
+
+      <InstallSheetHost />
 
       {/* Toasts */}
       <div className="toast-container">
