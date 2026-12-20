@@ -112,6 +112,7 @@ async def run(base: str, browser: str, screenshot: str) -> list:
                        "'vasco-e2e:latest'); true")
             await p.cmd("Page.reload")
             check("application chargée", await p.wait("!!document.querySelector('textarea')"))
+            check("pas d'entrée d'installation (PWA off)", not await p.js("!!document.querySelector('.install-entry')"))
             models = await p.js("fetch('/api/models').then(r => r.json()).then(d => d.providers.map(p => p.id))")
             check("moteur de test disponible", "ollama" in (models or []), models)
             uid = await p.js("JSON.parse(localStorage.getItem('vasco_user') || '{}').id")
