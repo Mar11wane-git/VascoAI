@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Check, Copy, MoreHorizontal, MoreVertical, PlusSquare, Share, Smartphone, X } from 'lucide-react';
-import { currentInstallTarget, dismissBanner, getInstallPrompt, qrUrl, sheetKeyHandler, shouldShowBanner } from '../lib/installApp.js';
+import { currentInstallTarget, dismissBanner, getInstallPrompt, qrUrl, sheetFor, sheetKeyHandler, shouldShowBanner } from '../lib/installApp.js';
 import { qrPath } from '../lib/qr.js';
 
 // ------------------------------------------------------------------ shared state
@@ -50,7 +50,7 @@ async function startInstall(target) {
       if (outcome !== 'unavailable') return; // accepted: Chrome installs; dismissed: the visitor said no
     }
   }
-  setSheet(target);
+  setSheet(sheetFor(target));
 }
 
 // ------------------------------------------------------------------ sidebar entry
@@ -118,13 +118,20 @@ function Step({ n, icon, children }) {
   );
 }
 
-function IosSafariSteps() {
+function IosSteps({ safari }) {
   return (
     <ol className="install-steps">
-      <Step n={1} icon={<MoreHorizontal size={18} />}>
-        Touchez <b>⋯</b> en bas, puis <b>Partager</b>
-        <small>Sur iOS 18 et avant : le bouton <Share size={13} className="inline-icon" /> en bas</small>
-      </Step>
+      {safari ? (
+        <Step n={1} icon={<MoreHorizontal size={18} />}>
+          Touchez <b>⋯</b> en bas, puis <b>Partager</b>
+          <small>Sur iOS 18 et avant : le bouton <Share size={13} className="inline-icon" /> en bas</small>
+        </Step>
+      ) : (
+        <Step n={1} icon={<Share size={18} />}>
+          Touchez le bouton <b>Partager</b> <Share size={13} className="inline-icon" /> du navigateur
+          <small>Souvent dans la barre d'adresse, ou dans le menu ⋯</small>
+        </Step>
+      )}
       <Step n={2} icon={<PlusSquare size={18} />}>Choisissez <b>« Sur l'écran d'accueil »</b></Step>
       <Step n={3}>Touchez <b>Ajouter</b> : Vasco apparaît sur votre écran d'accueil</Step>
     </ol>
@@ -182,30 +189,21 @@ function QrCode() {
   );
 }
 
-const SHEETS = {
-  'ios-safari': {
-    title: 'Installer sur iPhone',
-    body: () => (
-      <>
-        <IosSafariSteps />
-        <details className="install-fallback">
-          <summary>Pas de bouton Partager ? Ouvrez Vasco dans Safari</summary>
-          <CopyAddress />
-        </details>
-      </>
-    ),
-    arrow: true,
-  },
-  'ios-other': {
-    title: 'Ouvrez Vasco dans Safari',
-    body: () => (
-      <>
-        <p className="install-lead">Sur iPhone, seule l'app Safari peut ajouter Vasco à l'écran d'accueil. Copiez l'adresse et ouvrez-la dans Safari :</p>
+function IosSheetBody({ safari }) {
+  return (
+    <>
+      <IosSteps safari={safari} />
+      <details className="install-fallback">
+        <summary>Pas de bouton Partager ? Ouvrez Vasco dans Safari</summary>
         <CopyAddress />
-        <p className="install-then">Puis dans Safari : <b>⋯</b> → <b>Partager</b> → <b>« Sur l'écran d'accueil »</b>.</p>
-      </>
-    ),
-  },
+      </details>
+    </>
+  );
+}
+
+const SHEETS = {
+  'ios-safari': { title: 'Installer sur iPhone', body: () => <IosSheetBody safari />, arrow: true },
+  'ios-other-steps': { title: 'Installer sur iPhone', body: () => <IosSheetBody safari={false} /> },
   android: { title: 'Installer sur Android', body: () => <AndroidSteps /> },
   desktop: {
     title: 'Vasco sur votre téléphone',

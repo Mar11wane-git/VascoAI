@@ -137,3 +137,12 @@ export function sheetKeyHandler(close) {
     close();
   };
 }
+
+/**
+ * The sheet a target opens. Every iPhone gets the iPhone steps; outside Safari the wording names the
+ * browser's own Share button and there is no arrow at Safari's toolbar.
+ */
+export function sheetFor(target) {
+  if (target === 'ios-other') return 'ios-other-steps';
+  return ['ios-safari', 'android', 'desktop'].includes(target) ? target : null;
+}

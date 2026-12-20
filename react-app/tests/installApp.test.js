@@ -11,6 +11,7 @@ import {
   getInstallPrompt,
   installTarget,
   qrUrl,
+  sheetFor,
   sheetKeyHandler,
   shouldShowBanner,
 } from '../src/lib/installApp.js';
@@ -256,4 +257,14 @@ test('other keys pass through the sheet handler untouched', () => {
   handler(e);
   assert.equal(closed, 0);
   assert.equal(e.defaultPrevented, false);
+});
+
+// ------------------------------------------------------------------ which sheet a target opens
+
+test('every iPhone gets the iPhone steps sheet (owner decision: no separate « open in Safari » sheet)', () => {
+  assert.equal(sheetFor('ios-safari'), 'ios-safari');
+  assert.equal(sheetFor('ios-other'), 'ios-other-steps');
+  assert.equal(sheetFor('android'), 'android');
+  assert.equal(sheetFor('desktop'), 'desktop');
+  assert.equal(sheetFor('none'), null);
 });
